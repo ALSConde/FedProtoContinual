@@ -10,6 +10,10 @@ def block_aux_loss(
     head: torch.nn.Module,
     class_ids: Sequence[int],
 ) -> torch.Tensor:
+    """Cross-entropy of a linear head on the newest block over the classes of this step.
+
+    `head` maps block_dim -> len(class_ids); labels are remapped to 0..len-1.
+    """
     remap = torch.full(
         (int(max(class_ids)) + 1,), -1, dtype=torch.long, device=y.device
     )
@@ -29,6 +33,12 @@ def old_margin_loss(
     old_ids: Sequence[int],
     margin: float,
 ) -> torch.Tensor:
+    """mean_i max_k relu(s_k(x_i) - s_y(x_i) + margin) over old classes k.
+
+    `logits` are already scaled by the classifier scale, so `margin` is in logit units
+    (scale 20 and a cosine margin of 0.2 -> 4.0). Uses the hardest old class (max), which is
+    the one that actually steals the sample.
+    """
     if len(old_ids) == 0:
         return logits.sum() * 0.0
     old = torch.as_tensor(list(old_ids), device=logits.device)
@@ -40,5 +50,6 @@ def old_margin_loss(
 def new_block_leak(
     z_new: torch.Tensor, anchor: Optional[torch.Tensor] = None
 ) -> torch.Tensor:
+    """Mean squared norm of the new block (around `anchor` when given)."""
     d = z_new if anchor is None else z_new - anchor
     return d.pow(2).sum(dim=1).mean()
