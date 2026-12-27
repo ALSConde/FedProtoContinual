@@ -50,6 +50,14 @@ _INERTIAL_FILENAME_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Supported class-ordering strategies for dataset construction.
+# sequential: classes are presented in order 0, 1, 2, ...
+# random: classes are presented in a random order, but the same order is used for all
+# clients and all rounds (deterministic from the seed).
+CLASS_ORDER_SEQUENTIAL = "sequential"
+CLASS_ORDER_RANDOM = "random"
+VALID_CLASS_ORDERS = (CLASS_ORDER_SEQUENTIAL, CLASS_ORDER_RANDOM)
+
 
 def _parse_meta_from_path(path: Path) -> Optional[dict]:
     m = _INERTIAL_FILENAME_RE.search(path.stem)
@@ -202,15 +210,55 @@ def parse_int_list_config(value) -> list[int]:
     return [int(part.strip()) for part in str(value).split(",") if part.strip()]
 
 
+def resolve_class_order(
+    num_classes_total: int, mode: str = CLASS_ORDER_SEQUENTIAL, seed: int = 0
+) -> list[int]:
+    """Order in which the classes are presented in the class-incremental scenario.
+
+    "sequential" is 0, 1, 2, ...; "random" is a permutation drawn from `seed` ONLY (never the
+    client or round seed), so the server, every client and every re-run see the same order.
+    """
+    if mode not in VALID_CLASS_ORDERS:
+        raise ValueError(
+            f"Unknown class-order '{mode}'. Expected one of {VALID_CLASS_ORDERS}."
+        )
+    if mode == CLASS_ORDER_SEQUENTIAL:
+        return list(range(num_classes_total))
+    rng = np.random.RandomState(int(seed))
+    return [int(c) for c in rng.permutation(num_classes_total)]
+
+
 def build_class_schedule(
-    num_classes_total: int, classes_per_step: int
+    num_classes_total: int,
+    classes_per_step: int,
+    class_order: Optional[list[int]] = None,
 ) -> list[list[int]]:
+    """Classes of each step, in presentation order (`class_order`, default 0..N-1)."""
     if classes_per_step <= 0:
         raise ValueError("classes_per_step must be a positive integer.")
+    order = list(range(num_classes_total)) if class_order is None else list(class_order)
+    if sorted(order) != list(range(num_classes_total)):
+        raise ValueError(
+            "class_order must be a permutation of range(num_classes_total="
+            f"{num_classes_total}); got {order}."
+        )
     return [
-        list(range(start, min(start + classes_per_step, num_classes_total)))
+        order[start : start + classes_per_step]
         for start in range(0, num_classes_total, classes_per_step)
     ]
+
+
+def schedule_from_config(
+    run_config, num_classes_total: int, classes_per_step: int
+) -> list[list[int]]:
+    """The one place where the run-config keys class-order / class-order-seed become a
+    schedule, shared by the server, the clients and the data loader."""
+    order = resolve_class_order(
+        num_classes_total,
+        str(run_config.get("class-order", CLASS_ORDER_SEQUENTIAL)).strip().lower(),
+        int(run_config.get("class-order-seed", 0)),
+    )
+    return build_class_schedule(num_classes_total, classes_per_step, order)
 
 
 def current_step_index(
@@ -342,13 +390,14 @@ def _apply_class_schedule(
     current_round: int,
     rounds_per_step: int,
     num_classes_total: Optional[int],
+    class_order: Optional[list[int]] = None,
 ) -> np.ndarray:
     if classes_per_step is None:
         return client_indices
     total_classes = (
         num_classes_total if num_classes_total is not None else int(labels.max()) + 1
     )
-    schedule = build_class_schedule(total_classes, classes_per_step)
+    schedule = build_class_schedule(total_classes, classes_per_step, class_order)
     allowed_classes = classes_in_current_step(current_round, rounds_per_step, schedule)
     labels_for_client = labels[client_indices]
     mask = np.isin(labels_for_client, list(allowed_classes))
@@ -439,6 +488,7 @@ def load_data(
     partition_mode: str = PARTITION_SUBJECT,
     val_split: str = VAL_SPLIT_WINDOW,
     class_retention: str = CLASS_RETENTION_DIRICHLET,
+    class_order: Optional[list[int]] = None,
 ):
 
     if class_retention not in VALID_CLASS_RETENTION:
@@ -510,6 +560,7 @@ def load_data(
                 current_round,
                 rounds_per_step,
                 num_classes_total,
+                class_order,
             )
             # Same seed formula a subject-mode client with this partition_id would use.
             seed_p = (
@@ -560,6 +611,7 @@ def load_data(
             current_round,
             rounds_per_step,
             num_classes_total,
+            class_order,
         )
 
     if len(client_indices) == 0:
