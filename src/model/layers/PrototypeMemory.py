@@ -37,7 +37,7 @@ class PrototypeMemory:
         self.num_classes = num_classes
         self.device = device
 
-        self._sum_h  = torch.zeros(num_classes, embedding_dim, device=device)
+        self._sum_h = torch.zeros(num_classes, embedding_dim, device=device)
         self._counts = torch.zeros(num_classes, dtype=torch.long, device=device)
 
     # ------------------------------------------------------------------
@@ -93,10 +93,10 @@ class PrototypeMemory:
             sum_h, counts, class_ids = memory.get_stats()
             # serialize and send as custom metrics to the server
         """
-        seen_mask  = self._counts > 0
-        class_ids  = seen_mask.nonzero(as_tuple=False).squeeze(1)
-        sum_h      = self._sum_h[class_ids]
-        counts     = self._counts[class_ids]
+        seen_mask = self._counts > 0
+        class_ids = seen_mask.nonzero(as_tuple=False).squeeze(1)
+        sum_h = self._sum_h[class_ids]
+        counts = self._counts[class_ids]
 
         return sum_h.cpu(), counts.cpu(), class_ids.cpu()
 
@@ -126,9 +126,9 @@ class PrototypeMemory:
         extra = new_num_classes - self.num_classes
 
         padding_h = torch.zeros(extra, self.embedding_dim, device=self.device)
-        padding_n = torch.zeros(extra, dtype=torch.long,   device=self.device)
+        padding_n = torch.zeros(extra, dtype=torch.long, device=self.device)
 
-        self._sum_h  = torch.cat([self._sum_h,  padding_h], dim=0)
+        self._sum_h = torch.cat([self._sum_h, padding_h], dim=0)
         self._counts = torch.cat([self._counts, padding_n], dim=0)
         self.num_classes = new_num_classes
 
@@ -146,10 +146,10 @@ class PrototypeMemory:
             mu_local:  shape (num_seen_classes, embedding_dim)
             class_ids: shape (num_seen_classes,)
         """
-        seen_mask  = self._counts > 0
-        class_ids  = seen_mask.nonzero(as_tuple=False).squeeze(1)
-        counts     = self._counts[class_ids].float().unsqueeze(1)
-        mu_local   = self._sum_h[class_ids] / counts
+        seen_mask = self._counts > 0
+        class_ids = seen_mask.nonzero(as_tuple=False).squeeze(1)
+        counts = self._counts[class_ids].float().unsqueeze(1)
+        mu_local = self._sum_h[class_ids] / counts
 
         return mu_local, class_ids
 
