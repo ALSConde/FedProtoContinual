@@ -8,7 +8,7 @@ per-class forgetting/BWT monitor) to an isolated subdirectory under
 selected metric.
 
 By default, it runs the "core" stage (the parameters that are always active,
-regardless of whether an expansion/incorporation is ever triggered):
+regardless of whether a local extractor is ever added or incorporated):
     local-epochs  (local training epochs per round)
     lambda-kd     (weight of the knowledge distillation term)
     tau           (confidence scale of the adaptive EMA of the global prototypes;
@@ -18,14 +18,14 @@ regardless of whether an expansion/incorporation is ever triggered):
 
 The "structural" parameters are searched in a second stage, with the core
 parameters fixed at the best values of the first stage:
-    theta-exp     (threshold on the saturation indicator g -> triggers expansion)
-    theta-alpha   (threshold on the contribution ratio -> triggers candidacy)
+    der-lambda-aux     (weight of the auxiliary loss on the newest local extractor)
+    der-block-dim      (width of each local extractor)
 
 Other hyperparameters commonly tuned in the project (all of which are
 defined in [tool.flwr.app.config] in pyproject.toml and can be added via
 --param): dirichlet-alpha, lambda-proto, lambda-kd, learning-rate,
-candidacy-quorum, candidacy-patience, vote-margin, a-max,
-incorporation-degrade-tolerance.
+candidacy-quorum, vote-margin, der-max-modules, der-max-global-blocks,
+der-propose-min-rounds, incorporation-degrade-tolerance.
 
 Examples
 --------
@@ -34,7 +34,7 @@ Full grid with the three default parameters, 5 rounds per trial:
 
 Add/(override) grid axes manually:
     python scripts/grid_search.py \\
-        --param theta-alpha=0.02,0.05,0.1 \\
+        --param der-lambda-aux=0,0.25,0.5 \\
         --param local-epochs=1,3 \\
         --param dirichlet-alpha=0.05,0.5
 
@@ -352,7 +352,7 @@ def main() -> None:
         default=[],
         metavar="name=v1,v2...",
         help=(
-            "Grid axis to vary, e.g., theta-alpha=0.02,0.05,0.1. Can be "
+            "Grid axis to vary, e.g., der-lambda-aux=0,0.25,0.5. Can be "
             "provided multiple times. If omitted, the default grid is used "
             f"({', '.join(DEFAULT_GRID.keys())})."
         ),

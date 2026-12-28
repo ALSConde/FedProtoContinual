@@ -8,8 +8,8 @@ Three sources are collected and cross-referenced:
                                (avg_inc_acc, server_eval_acc, bwt, avg_forgetting,
                                worst_class_forgetting[_id], worst_class_bwt[_id], ...).
   2. trial_*/run_log.txt    -- per-round training/evaluation MetricRecords logged
-                               by Flower (expansion_g, alpha_mean, contribution_ratio,
-                               incorp_* counters, train_loss, server_eval_acc, ...).
+                               by Flower (der_modules, der_params,
+                               der_* incorporation counters, train_loss, server_eval_acc, ...).
   3. trial_*/forgetting_per_class.csv -- per-round, per-class n/acc/bwt/forgetting,
                                written by ForgettingMonitor (ServerEvaluation.py).
 
@@ -439,7 +439,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--signals",
-        default="expansion_g,alpha_mean,contribution_ratio",
+        default="der_modules,der_params",
         help="comma-separated per-round signal names (from run_log.txt) to report distributions for",
     )
     parser.add_argument(

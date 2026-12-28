@@ -1,7 +1,7 @@
-"""prd_old_only (PRD restricted to the old classes) and the semantic-drift compensation of the
-old prototypes (client: compute_old_prototype_drift, server: aggregate_drift).
+"""Semantic-drift compensation of the old prototypes
+(client: compute_old_prototype_drift, server: PrototypeAggregator.aggregate_drift).
 
-Run: python scripts/test_old_only_drift.py
+Run: python scripts/test_drift_compensation.py
 """
 
 import copy
@@ -17,11 +17,8 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
-import src.client.ClientTask as CT
 from src.client.ClientTask import (
-    _prd_kwargs,
     compute_old_prototype_drift,
-    make_old_prototype_state,
     provisional_prototypes,
     train_fn,
 )
@@ -66,100 +63,11 @@ def _train(model, loader, **kw):
         device=DEVICE,
         known_consolidated={0, 1, 2},
         lambda_kd=1.0,
-        kd_mode="prd",
+        kd_mode="kl",
         kd_logit_scale=20.0,
     )
     args.update(kw)
     return train_fn(model, loader, memory, **args)
-
-
-# ----------------------------------------------------------------------------------
-# prd_old_only
-# ----------------------------------------------------------------------------------
-def test_old_only_state_is_constant():
-    model = _ready()
-    st = make_old_prototype_state(model, [0, 1, 2, 3], {3, 4}, learnable=False)
-    assert st.class_ids == [0, 1, 2] and not st.learnable
-    assert not st.student.requires_grad
-    kw = _prd_kwargs(st, torch.zeros(1))
-    assert (
-        kw["h_prd"] is None
-    )  # a constant reference keeps the embedding the PRD always used
-    learn = make_old_prototype_state(model, [0, 1, 2, 3], {3, 4}, learnable=True)
-    assert learn.student.requires_grad
-    assert _prd_kwargs(learn, torch.zeros(1))["h_prd"] is not None
-    print("old-only state is a constant reference OK")
-
-
-def test_old_only_restricts_the_prd_reference():
-    seen = []
-    original = CT.relation_distillation_loss
-
-    def spy(h_student, h_teacher, protos, *a, **k):
-        seen.append(None if protos is None else int(protos.shape[0]))
-        return original(h_student, h_teacher, protos, *a, **k)
-
-    CT.relation_distillation_loss = spy
-    try:
-        # known {0,1,2,3}, data of classes {3,4}: class 3 is present -> not "old"
-        for flag, expect in ((False, 4), (True, 3)):
-            seen.clear()
-            _train(
-                _ready(),
-                _loader([3, 4]),
-                known_consolidated={0, 1, 2, 3},
-                prd_old_only=flag,
-            )
-            assert seen and set(seen) == {expect}, (flag, set(seen))
-    finally:
-        CT.relation_distillation_loss = original
-    print("old-only drops the present classes from the PRD reference OK")
-
-
-def test_old_only_without_old_classes_is_no_kd():
-    """Every known class is present locally -> nothing to distil: the PRD gets an EMPTY
-    reference and returns None every time (so no PRD loss is added)."""
-    calls, results = [], []
-    original = CT.relation_distillation_loss
-
-    def spy(h_student, h_teacher, protos, *a, **k):
-        out = original(h_student, h_teacher, protos, *a, **k)
-        calls.append(None if protos is None else int(protos.shape[0]))
-        results.append(out)
-        return out
-
-    CT.relation_distillation_loss = spy
-    try:
-        _train(_ready(), _loader([0, 1, 2]), prd_old_only=True)
-        assert calls and set(calls) == {0} and all(r is None for r in results)
-        calls.clear()
-        results.clear()
-        # the legacy PRD does constrain the present classes
-        _train(_ready(), _loader([0, 1, 2]))
-        assert set(calls) == {3} and all(r is not None for r in results)
-    finally:
-        CT.relation_distillation_loss = original
-    print("old-only with no old class adds no PRD loss OK")
-
-
-def test_old_only_guards_and_no_export():
-    try:
-        _train(_ready(), _loader([3, 4]), kd_mode="kl", prd_old_only=True)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("prd_old_only needs a PRD kd_mode")
-    out = {}
-    _train(_ready(), _loader([3, 4]), prd_old_only=True, prd_out=out)
-    assert out == {}  # constants: nothing to upload
-    # off by default: identical to not passing it
-    # one model at a time: training consumes the global RNG
-    a = _ready()
-    _train(a, _loader([3, 4]))
-    b = _ready()
-    _train(b, _loader([3, 4]), prd_old_only=False)
-    assert all(torch.equal(x, y) for x, y in zip(a.parameters(), b.parameters()))
-    print("old-only guards / no export / off by default OK")
 
 
 # ----------------------------------------------------------------------------------
@@ -220,8 +128,8 @@ def test_drift_kernel():
     with torch.no_grad():
         model.eval()
         for x, _ in loader:
-            h0.append(start.embed_both(x)[1])
-            h1.append(model.embed_both(x)[1])
+            h0.append(start.embed(x))
+            h1.append(model.embed(x))
     h0, h1 = torch.cat(h0), torch.cat(h1)
     ids, sum_delta, mass = compute_old_prototype_drift(
         model, start, loader, DEVICE, {0, 1, 2}, sigma_factor=1e6
@@ -383,7 +291,7 @@ def test_strategies_fold_drift():
     except ImportError:
         pass
 
-    def make_reply(stats, drift=None, update=None):
+    def make_reply(stats, drift=None):
         request = Message(
             content=RecordDict({"config": ConfigRecord({})}),
             dst_node_id=0,
@@ -392,8 +300,6 @@ def test_strategies_fold_drift():
         cfg = {"proto_stats": pickle.dumps(stats)}
         if drift is not None:
             cfg["old_proto_drift"] = pickle.dumps(drift)
-        if update is not None:
-            cfg["old_proto_update"] = pickle.dumps(update)
         content = RecordDict(
             {
                 "arrays": ArrayRecord({"w": torch.ones(2)}),
@@ -444,22 +350,10 @@ def test_strategies_fold_drift():
         )
         sent, ids = pickle.loads(s._latest_proto_bytes)
         assert torch.allclose(sent[0], mu[0]) and ids.tolist() == [0, 1]
-        # learned-prototype update and drift in the same round: EMA first, drift after
-        upd = (torch.tensor([0]), torch.tensor([[0.0, 5.0, 0, 0]]), 40)
-        before = s.proto_aggregator.mu_global.clone()
-        s.aggregate_train(3, [make_reply(empty_stats, drift=drift, update=upd)])
-        alpha_u = 1 - math.exp(-40 / 50.0)
-        after_old = (1 - alpha_u) * before[0] + alpha_u * upd[1][0]
-        expected = after_old + a0 * torch.tensor([1.0, 0, 0, 0])
-        assert torch.allclose(s.proto_aggregator.mu_global[0], expected, atol=1e-5)
-    print("FedAvg / FedProx fold drift (alone and with a learned update) OK")
+    print("FedAvg / FedProx fold drift OK")
 
 
 if __name__ == "__main__":
-    test_old_only_state_is_constant()
-    test_old_only_restricts_the_prd_reference()
-    test_old_only_without_old_classes_is_no_kd()
-    test_old_only_guards_and_no_export()
     test_drift_zero_when_nothing_moved()
     test_drift_selection_and_modes()
     test_drift_kernel()
@@ -468,4 +362,4 @@ if __name__ == "__main__":
     test_collect_old_proto_drift()
     test_round_trip_client_to_server()
     test_strategies_fold_drift()
-    print("\nall old-only / drift-compensation checks passed")
+    print("\nall drift-compensation checks passed")

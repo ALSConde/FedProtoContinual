@@ -25,7 +25,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from test_old_only_drift import (  # reuse the toy model / data helpers
+from test_drift_compensation import (  # reuse the toy model / data helpers
     DEVICE,
     PrototypeMemory,
     _loader,
@@ -41,7 +41,7 @@ def class_means(model, loader, classes):
     model.eval()
     sums, counts = {c: 0.0 for c in classes}, {c: 0 for c in classes}
     for x, y in _device_batches(loader, DEVICE):
-        h = model.embed_both(x)[1]
+        h = model.embed(x)
         for c in classes:
             m = y == c
             if m.any():

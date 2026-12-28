@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "FedProtoContinual"
-version = "0.0.7"
+version = "0.0.8"
 description = "Federated Learning With Prototype and Continual Learning"
 license = "Apache-2.0"
 dependencies = [
@@ -45,103 +45,84 @@ input-dim = 6
 batch-size = 32
 hidden-dim = 64
 d-hat-global = 16
-d-hat-local = 8
-tau=250
+tau = 250
 # --- Dataset config ---
 data-root = "./storage/utd_mhad"
 window-size = 60
 stride = 30
 dirichlet-alpha = 0.1
-# --- Expansion config ---
-theta-exp=0.04
-a-max = 3
-# theta-alpha = 0.30
-theta-alpha = 0.15
-candidacy-patience = 3
-candidacy-cooldown = 5
-candidacy-quorum = 0.5
-vote-adapt-steps = 20
-vote-margin = 0.001
-vote-adapt-lr = 0.001
-# --- MoFe vote / leave-one-out pruning (vote-mode = "legacy" keeps the old protocol) ---
-vote-mode = "mofe"
-vote-loss-margin = 0.01
-vote-z = 1.0
-prune-enabled = true
-prune-margin = 0.01
-prune-patience = 5
-loo-ema = 0.7
-# --- probation of a candidate (shadow adapter co-trained by every client); 0 = vote immediately ---
-shadow-rounds = 8
-shadow-window = 3
-lambda-mofe = 0.5
-mofe-train-margin = 0.0
-incorporation-monitor-rounds = 3
-incorporation-degrade-tolerance = 0.05
-incorporation-baseline-window = 3
-incorp_status="true"
-# --- Knowledge Distillation config ---
-kd-mode="kl"
-lambda-kd=1.0
-kd-temperature=2.0
-kd-refresh-rounds=10
-lambda-proto=1.0
-# --- Continual config
+# --- Continual config ---
 num-classes-total = 27
 classes-per-step = 3
 rounds-per-step = 10
+# order the classes are presented in the class-incremental scenario: "sequential" (0,1,2,...) or
+# "random" (a permutation drawn from class-order-seed only: identical on server, clients and re-runs)
+class-order = "sequential"
+class-order-seed = 0
 eval-batch-size = 16
 # --- ablation flags (see src/utils/ablation.py) ---
 fl-algorithm = "fedavg"
 proximal-mu = 0.01
-use-local-adapter = true
-enable-expansion = true
-enable-incorporation = true
 enable-kd = true
-# --- prototype / CE behaviour flags (default off = previous behaviour) ---
+enable-expansion = true       # one own local extractor per class step (DER-like local branch)
+enable-incorporation = false  # propose / vote / freeze the newest local extractor as a global block
+
+# --- DER-like local branch (src/model/blocks/LocalBranch.py, src/client/StepExpansionPolicy.py) ---
+der-block-dim = 32            # GRU width of each local extractor
+der-max-modules = 4           # budget: at most this many local extractors per client
+der-width-mult = 1.0          # >1 widens new modules with the interference signal
+interference-floor = 0.5      # interference below this keeps the base width
+der-module-rounds = 10        # rounds per step when there is no class schedule
+# weight of the shared block in the class score: "auto" = 0 in class-incremental (its old-class
+# prototypes go stale) and 1 otherwise; or a number in [0, 1]
+der-shared-weight = "auto"
+# how the block similarities are combined: "z" (each block's cosines standardised across the
+# classes that own it, temperature der-score-temp), "cos" (plain mean of cosines, scale = the
+# learned classifier scale) or "typ" (typicality; worse in our tests, kept for study)
+der-score = "z"
+der-score-temp = 3.0
+der-lambda-aux = 0.0          # auxiliary loss on the newest block
+der-lambda-margin = 0.0       # margin vs the hardest old class (hurt in our tests)
+der-margin = 4.0
+der-lambda-shared-ce = 1.0    # CE of the shared branch alone (it must work without the local blocks)
+# --- incorporation of DER blocks (src/server/DerIncorporation.py) ---
+der-max-global-blocks = 3
+der-propose-min-rounds = 2    # rounds a module is trained before it may be proposed
+der-propose-min-quality = 0.0
+candidacy-quorum = 0.5        # fraction of yes-votes that accepts a candidate
+vote-margin = 0.03            # accuracy gain (with vs without the block) that counts as a yes
+incorporation-monitor-rounds = 3
+incorporation-degrade-tolerance = 0.05
+incorporation-baseline-window = 3
+
+# --- Shared-branch objective ---
+lambda-proto = 1.0
+# --- Knowledge Distillation of the shared embedding ---
+# kd-mode = kl | embedding_mse | prd | kl+prd
+kd-mode = "kl"
+lambda-kd = 1.0
+kd-temperature = 2.0
+kd-refresh-rounds = 10        # teacher refresh period when there is no class schedule
+kd-scale-mode = "const"
+kd-logit-scale = 1.0
+# prd-reduction = "sum" (paper) | "mean" over the old prototypes; prd-weight multiplies the PRD
+# term only (effective weight = lambda-kd * prd-weight, the KL term keeps lambda-kd)
+prd-reduction = "mean"
+prd-weight = 1.0
+# --- prototype / CE behaviour flags ---
 ce-local-classes = false
 proto-prepass = false
 proto-postpass = false
-# --- optimizer split / lr groups / local-branch init (defaults = previous behaviour) ---
-# lambda-proto-shared / lambda-proto-local / lambda-kd-shared: -1 = same as lambda-proto / lambda-kd
-split-optimizers = false
-kd-on = "local"
-kd-scale-mode = "const"
-kd-logit-scale = 1.0
-cls-loss = "ce"
-cls-margin = 0.2
-# cls-loss = ce | triplet | contrastive | ppp | nce ; cls-tau = temperature of ppp/nce
-cls-tau = 0.1
-# kd-mode = kl | embedding_mse | prd | kl+prd ; log-geometry adds geo_* intra/inter-class metrics
-log-geometry = false
-# prd-learn-protos: old-class prototypes become learnable (kd-mode must be prd or kl+prd) and are
-# folded into the global ones by EMA. Optional keys: prd-proto-lr (default = round lr),
-# prd-proto-tau (EMA scale of the old classes, default = tau)
-prd-learn-protos = false
-# prd-reduction = "sum" (paper) | "mean" over the old prototypes; prd-weight multiplies the PRD
-# term only (effective weight = lambda-kd * prd-weight, the KL term keeps lambda-kd);
-# log-loss-terms adds lt_* metrics: value and embedding-gradient norm of each loss term.
-prd-reduction = "mean"
-prd-weight = 1.0
-log-loss-terms = false
-# prd-old-only: the PRD term uses only the known classes ABSENT from the client data (paper P_o),
-# with constant prototypes. drift-comp: clients send the semantic drift of their samples around
-# the old prototypes and the server shifts them (EMA, scale prd-proto-tau); drift-comp-sigma is
-# the kernel bandwidth as a multiple of the RMS distance to each prototype.
-prd-old-only = false
+# drift-comp: clients send the semantic drift of their samples around the old prototypes and the
+# server shifts them (EMA, scale drift-tau, default = tau); drift-comp-sigma is the kernel
+# bandwidth as a multiple of the RMS distance to each prototype.
 drift-comp = false
 drift-comp-sigma = 1.0
-expansion-signal = "g"
-interference-floor = 0.5
-expansion-cooldown = 0
-lambda-proto-shared = -1.0
-lambda-proto-local = -1.0
-lambda-kd-shared = -1.0
+# drift-tau = 250
+# --- learning-rate multipliers on top of the round lr ---
 lr-scale-extractor = 1.0
 lr-scale-adapter-global = 1.0
 lr-scale-local = 1.0
-near-identity-eps-local = 0.001
-alpha-init = 0.0
 report-window = 5
 # --- federation size guards (centralized baseline = 1 node) ---
 min-nodes = 2

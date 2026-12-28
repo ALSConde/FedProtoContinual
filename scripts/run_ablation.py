@@ -7,28 +7,22 @@ paired-by-seed comparison table.
 
 Suites
 ------
-ladder      A0..A4, cumulative:
-              A0_protos  prototype classifier + global adapter (no local adapter, no KD)
-              A1_local   + local adapter (personalization)
-              A2_kd      + global-knowledge distillation
-              A3_exp     + width/depth expansion of the local adapter
-              A4_full    + candidacy/vote/incorporation of local adapters
-loo         leave-one-out from A4_full (no KD / no expansion / no incorporation / no
-            local adapter) -- the cumulative ladder confounds a component's effect with
-            the order it is added in, leave-one-out does not.
-algorithm   A4_full (FedAvg) vs FedProx (one ALG_fedprox_mu<mu> profile per --mu value).
+ladder      A0..A3, cumulative:
+              A0_shared  shared branch only: prototype classifier + global adapter (no KD,
+                         no local extractors)
+              A1_kd      + distillation of the shared embedding
+              A2_der     + DER-like local branch: one own extractor per class step
+              A3_full    + incorporation: the newest local extractor is proposed, voted on
+                         and, if accepted, becomes a frozen global block
+loo         leave-one-out from A3_full (no KD / no local branch / no incorporation) -- the
+            cumulative ladder confounds a component's effect with the order it is added in,
+            leave-one-out does not.
+algorithm   A3_full (FedAvg) vs FedProx (one ALG_fedprox_mu<mu> profile per --mu value).
 central     CENTRAL (upper bound: ONE client holding the whole pool, partition-mode=pooled)
             and CENTRAL_UNION (like-for-like with the subject-mode ladder: ONE client holding
             the union of the subject clients' retained data, partition-mode=subject-union).
             Both: min-nodes=1, expected-nodes=1.
             Needs simulation.num-supernodes = 1 (see below), so it is NOT part of 'all'.
-loss        classification-loss x distillation factorial on top of A2_kd (local adapter + KD,
-            no expansion/incorporation): {ce, ppp} x {kl, prd}, plus the exploratory
-            L_ppp_prd_learn (learnable old prototypes). Screening suite: few moving parts,
-            so the loss effect is not mixed with when the expansions fire.
-loss-full   the same cells on top of A4_full (LF_* profiles): confirmation, with fresh seeds.
-            The expansion thresholds were tuned with the CE: compare the expansion counts
-            (expanded_width / expanded_depth) before attributing a gap to the loss.
 all         ladder + loo + algorithm.
 
 Centralized baseline (suite 'central')
@@ -44,7 +38,7 @@ Rounds x local-epochs is the epoch budget: keep the same --fixed num-server-roun
 local-epochs for CENTRAL and for the ladder.
 
 Results live in a flat layout, <results-dir>/<profile>/seed_<k>/, so a profile that
-belongs to several suites (A4_full) is run once and reused (grid_search's cache checks
+belongs to several suites (A3_full) is run once and reused (grid_search's cache checks
 that the saved run_config matches). To repeat a suite under another setting (e.g. the
 ladder under FedProx), use a different --results-dir; the runner refuses to overwrite
 runs produced with a different config unless --force-rerun is given.
@@ -58,9 +52,7 @@ Usage
     python scripts/run_ablation.py --suite algorithm --seeds 100-102 --mu 0.001,0.01,0.1 \
         --results-dir outputs/tuning
     python scripts/run_ablation.py --report outputs/ablation --suite ladder
-    python scripts/run_ablation.py --suite loss --seeds 101-105 --results-dir outputs/loss_screen
-    python scripts/run_ablation.py --report outputs/loss_screen --suite loss
-
+    
 Seeds: tune hyperparameters (and FedProx mu) on separate seeds (e.g. 100-102) and keep
 0-9 for the final numbers. Pass tuned values to every profile with --fixed so that all
 profiles share exactly the same hyperparameters.
@@ -96,7 +88,6 @@ def _load_grid_search():
 BASE_FLAGS: dict[str, Any] = {"training-scenario": "federated"}
 
 _OFF = {
-    "use-local-adapter": False,
     "enable-kd": False,
     "enable-expansion": False,
     "enable-incorporation": False,
@@ -108,88 +99,29 @@ def _on(**extra) -> dict[str, Any]:
 
 
 LADDER: dict[str, dict[str, Any]] = {
-    "A0_protos": _on(),
-    "A1_local": _on(**{"use-local-adapter": True}),
-    "A2_kd": _on(**{"use-local-adapter": True, "enable-kd": True}),
-    "A3_exp": _on(
-        **{"use-local-adapter": True, "enable-kd": True, "enable-expansion": True}
-    ),
-    "A4_full": _on(
-        **{
-            "use-local-adapter": True,
-            "enable-kd": True,
-            "enable-expansion": True,
-            "enable-incorporation": True,
-        }
+    "A0_shared": _on(),
+    "A1_kd": _on(**{"enable-kd": True}),
+    "A2_der": _on(**{"enable-kd": True, "enable-expansion": True}),
+    "A3_full": _on(
+        **{"enable-kd": True, "enable-expansion": True, "enable-incorporation": True}
     ),
 }
 
-FULL = LADDER["A4_full"]
-
-# Loss factorial: {CE, PPP} x {KL, PRD}. log-geometry is on everywhere so that the intra/inter
-# class diagnostics (geo_*) exist for every cell (constant key set across clients).
-_LOSS_CELLS: dict[str, dict[str, Any]] = {
-    "ce_kl": {"cls-loss": "ce", "kd-mode": "kl"},
-    "ppp_kl": {"cls-loss": "ppp", "kd-mode": "kl"},
-    "ce_prd": {"cls-loss": "ce", "kd-mode": "prd"},
-    "ppp_prd": {"cls-loss": "ppp", "kd-mode": "prd"},
-    # exploratory (not part of the factorial): old prototypes learned by the PRD and
-    # folded into the global ones by the server EMA
-    "ppp_prd_learn": {"cls-loss": "ppp", "kd-mode": "prd", "prd-learn-protos": True},
-    # exploratory, built on ppp_kl (the loss-screen winner): PRD ADDED to the KL (mean over the
-    # old prototypes) instead of replacing it, restricted or not to the old classes, and the
-    # semantic-drift compensation of the old prototypes alone and combined
-    "ppp_klprd": {"cls-loss": "ppp", "kd-mode": "kl+prd", "prd-reduction": "mean"},
-    "ppp_klprd_old": {
-        "cls-loss": "ppp",
-        "kd-mode": "kl+prd",
-        "prd-reduction": "mean",
-        "prd-old-only": True,
-    },
-    # drift-comp-sigma 0.5: the tightest bandwidth was the best in scripts/sdc_probe.py (toy data,
-    # so a starting point, not a tuned value)
-    "ppp_kl_sdc": {
-        "cls-loss": "ppp",
-        "kd-mode": "kl",
-        "drift-comp": True,
-        "drift-comp-sigma": 0.5,
-    },
-    "ppp_klprd_old_sdc": {
-        "cls-loss": "ppp",
-        "kd-mode": "kl+prd",
-        "prd-reduction": "mean",
-        "prd-old-only": True,
-        "drift-comp": True,
-        "drift-comp-sigma": 0.5,
-    },
-}
-
-
-def loss_profiles(base: dict[str, Any], prefix: str) -> dict[str, dict[str, Any]]:
-    return {
-        f"{prefix}_{cell}": {**base, **flags, "log-geometry": True}
-        for cell, flags in _LOSS_CELLS.items()
-    }
-
-
-LOSS = loss_profiles(LADDER["A2_kd"], "L")
-LOSS_FULL = loss_profiles(LADDER["A4_full"], "LF")
+FULL = LADDER["A3_full"]
 
 LOO: dict[str, dict[str, Any]] = {
     "LOO_noKD": {**FULL, "enable-kd": False},
-    "LOO_noExp": {**FULL, "enable-expansion": False},
-    "LOO_noInc": {**FULL, "enable-incorporation": False},
     "LOO_noLocal": {
         **FULL,
-        "use-local-adapter": False,
         "enable-expansion": False,
         "enable-incorporation": False,
     },
+    "LOO_noInc": {**FULL, "enable-incorporation": False},
 }
 
 
 def algorithm_profiles(mus: list[float]) -> dict[str, dict[str, Any]]:
-    profiles = {"A4_full": {**FULL, "fl-algorithm": "fedavg"}}
+    profiles = {"A3_full": {**FULL, "fl-algorithm": "fedavg"}}
     for mu in mus:
         profiles[f"ALG_fedprox_mu{mu:g}"] = {
             **FULL,
@@ -202,7 +134,7 @@ def algorithm_profiles(mus: list[float]) -> dict[str, dict[str, Any]]:
 CENTRAL: dict[str, dict[str, Any]] = {
     # Upper bound: every window of every non-held-out subject, no class retention.
     "CENTRAL": {
-        **LADDER["A0_protos"],
+        **LADDER["A0_shared"],
         "partition-mode": "pooled",
         "min-nodes": 1,
         "expected-nodes": 1,
@@ -210,7 +142,7 @@ CENTRAL: dict[str, dict[str, Any]] = {
     # Like-for-like with the subject-mode ladder: the union of the data the 5 subject
     # clients hold (same per-subject class retention), seen by ONE client.
     "CENTRAL_UNION": {
-        **LADDER["A0_protos"],
+        **LADDER["A0_shared"],
         "partition-mode": "subject-union",
         "min-nodes": 1,
         "expected-nodes": 1,
@@ -224,13 +156,9 @@ def build_suite(name: str, mus: list[float]) -> dict[str, dict[str, Any]]:
     if name == "ladder":
         return dict(LADDER)
     if name == "loo":
-        return {"A4_full": LADDER["A4_full"], **LOO}
+        return {"A3_full": LADDER["A3_full"], **LOO}
     if name == "algorithm":
         return algorithm_profiles(mus)
-    if name == "loss":
-        return dict(LOSS)
-    if name == "loss-full":
-        return dict(LOSS_FULL)
     if name == "all":
         return {**LADDER, **LOO, **algorithm_profiles(mus)}
     raise ValueError(f"unknown suite {name!r}")
@@ -243,27 +171,9 @@ def default_pairs(profiles: list[str]) -> list[tuple[str, str]]:
     for prev, cur in zip(ladder_names, ladder_names[1:]):
         if prev in profiles and cur in profiles:
             pairs.append((cur, prev))
-    if "A4_full" in profiles:
-        pairs += [(p, "A4_full") for p in profiles if p.startswith("LOO_")]
-    if "A4_full" in profiles:
-        pairs += [(p, "A4_full") for p in profiles if p.startswith("ALG_fedprox")]
-    for prefix in ("L", "LF"):
-        cell = lambda c: f"{prefix}_{c}"
-        for treat, ref in (
-            ("ppp_prd", "ce_kl"),  # primary: the combination against the baseline
-            ("ppp_kl", "ce_kl"),  # PPP alone
-            ("ce_prd", "ce_kl"),  # PRD alone
-            ("ppp_prd", "ppp_kl"),  # PRD on top of PPP
-            ("ppp_prd", "ce_prd"),  # PPP on top of PRD
-            ("ppp_prd_learn", "ppp_prd"),  # exploratory: learnable old prototypes
-            ("ppp_klprd", "ppp_kl"),  # exploratory: PRD (mean) on top of the KL
-            ("ppp_klprd_old", "ppp_kl"),  # ... restricted to the old classes
-            ("ppp_klprd_old", "ppp_klprd"),  # effect of the old-only restriction
-            ("ppp_kl_sdc", "ppp_kl"),  # drift compensation alone
-            ("ppp_klprd_old_sdc", "ppp_kl"),  # everything together
-        ):
-            if cell(treat) in profiles and cell(ref) in profiles:
-                pairs.append((cell(treat), cell(ref)))
+    if "A3_full" in profiles:
+        pairs += [(p, "A3_full") for p in profiles if p.startswith("LOO_")]
+        pairs += [(p, "A3_full") for p in profiles if p.startswith("ALG_fedprox")]
     return pairs
 
 
@@ -542,9 +452,8 @@ def report(args) -> None:
 
     metrics = [m.strip() for m in args.metrics.split(",")]
     profiles = list(data)
-    order = [p for p in [*LADDER, *LOO, *LOSS, *LOSS_FULL] if p in profiles] + [
+    order = [p for p in [*LADDER, *LOO] if p in profiles] + [
         p for p in profiles if p not in LADDER and p not in LOO
-        and p not in LOSS and p not in LOSS_FULL
     ]
 
     if args.pairs:
@@ -634,7 +543,7 @@ def main() -> None:
     )
     p.add_argument(
         "--suite",
-        choices=["ladder", "loo", "algorithm", "central", "loss", "loss-full", "all"],
+        choices=["ladder", "loo", "algorithm", "central", "all"],
         default="ladder",
         help="Profiles to run (or, with --report, to include). Default: ladder.",
     )
