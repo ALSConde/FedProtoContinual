@@ -1,25 +1,35 @@
-from dataclasses import dataclass
-from typing import Callable, Mapping, Optional, Sequence, Union
+"""Client-side training and evaluation of the DER-like local branch.
+
+One training step (`_der_train_step`) serves every configuration: with no local extractor yet
+it reduces to the shared-branch objective (prototype CE + alignment + KD).
+
+    L = CE(scores over all classes)           scores = mean over the blocks a class OWNS
+      + lambda_shared_ce * CE(shared-only scores)   the shared branch must work on its own
+      + lambda_proto  * L_proto(h_shared)     shared embedding vs the server prototypes
+      + lambda_aux    * L_aux(z_newest)       newest block separates this step's classes
+      + lambda_margin * L_margin(scores)      true class beats the hardest OLD class
+      + lambda_kd     * KD(h_shared, teacher) shared branch stays close to the round start
+      [+ mu/2 ||w - w_round_start||^2]        FedProx
+"""
+
+from typing import Callable, Mapping, Optional, Sequence
+
 import torch
-from torch.utils.data import TensorDataset, random_split, DataLoader
 import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
 from src.model.Models import FCLModel
-from src.model.blocks.Adapter import Adapter
 from src.model.layers.PrototypeMemory import PrototypeMemory
 from src.utils.losses.Losses import (
     distillation_loss,
     distillation_loss_kl,
-    local_class_prototypes,
     prototype_alignment_loss,
-    split_by_know,
 )
-from src.utils.losses.PrototypeLosses import (
-    embedding_geometry,
-    ppp_loss,
-    proto_nce_loss,
-    relation_distillation_loss,
-    valid_prototype_mask,
-)
+from src.utils.losses.PrototypeLosses import relation_distillation_loss
+from src.utils.losses.RetentionLosses import block_aux_loss, old_margin_loss
+
+VALID_KD_MODES = ("kl", "embedding_mse", "prd", "kl+prd")
+_LR_SCALE_KEYS = ("extractor", "adapter_global", "local")
 
 
 def _device_batches(
@@ -87,100 +97,6 @@ def _class_ce(
     return F.cross_entropy(logits.index_select(1, ids), remap[y])
 
 
-VALID_CLS_LOSSES = ("ce", "triplet", "contrastive", "ppp", "nce")
-VALID_KD_MODES = ("kl", "embedding_mse", "prd", "kl+prd")
-
-
-def _prototype_metric_loss(
-    model: FCLModel,
-    h: torch.Tensor,
-    y: torch.Tensor,
-    ce_index: Optional[tuple[torch.Tensor, torch.Tensor]],
-    kind: str,
-    margin: float,
-) -> torch.Tensor:
-    """Margin-based alternative to the prototype cross-entropy (flag cls-loss).
-
-    Distances are cosine distances d = 1 - cos(h, prototype) in [0, 2]; the prototypes are the
-    classifier's (constants here, as in the CE) and act as proxies, so no pairs/triplets of
-    samples are needed. Negatives are the other prototypes that exist (non-zero) and, with
-    ce-local-classes, only the classes present in the local data (same scope as the CE).
-      triplet      batch-hard proxy triplet: relu(d(h, p_y) - min_k d(h, p_k) + margin)
-      contrastive  d(h, p_y)^2 + mean_k relu(margin - d(h, p_k))^2
-    Unlike the softmax, a hinge stops pushing a sample once its margin is met, so the push
-    away from other (e.g. old) prototypes is bounded.
-    """
-    protos = model.classifier.prototypes
-    dist = 1.0 - F.normalize(h, dim=1) @ F.normalize(protos, dim=1).t()
-    valid = protos.norm(dim=1) > 0
-    if ce_index is not None:
-        keep = torch.zeros_like(valid)
-        keep[ce_index[0]] = True
-        valid = valid & keep
-    rows = torch.arange(len(y), device=h.device)
-    pos = dist[rows, y]
-    neg_mask = valid.unsqueeze(0).expand_as(dist).clone()
-    neg_mask[rows, y] = False
-    has_neg = neg_mask.any(dim=1)
-    if kind == "triplet":
-        hardest = (
-            torch.where(neg_mask, dist, torch.full_like(dist, 4.0)).min(dim=1).values
-        )
-        per_sample = F.relu(pos - hardest + margin) * has_neg
-        return per_sample.sum() / has_neg.sum().clamp_min(1)
-    if kind == "contrastive":
-        push = (F.relu(margin - dist).pow(2) * neg_mask).sum(dim=1) / neg_mask.sum(
-            dim=1
-        ).clamp_min(1)
-        return (pos.pow(2) + push).mean()
-    raise ValueError(f"Unknown cls loss '{kind}'. Expected one of {VALID_CLS_LOSSES}.")
-
-
-def _cls_loss(
-    model: FCLModel,
-    h: torch.Tensor,
-    y: torch.Tensor,
-    logits: torch.Tensor,
-    ce_index: Optional[tuple[torch.Tensor, torch.Tensor]],
-    cls_loss: str = "ce",
-    cls_margin: float = 0.2,
-    cls_tau: float = 0.1,
-) -> torch.Tensor:
-    """The classification objective: the prototype cross-entropy (default), a margin loss
-    on the same prototypes (triplet / contrastive), or one of the batch-aware prototype
-    objectives that handle intra-class compactness and inter-class separation together
-    (ppp = CoPE's pseudo-prototypical proxy loss, nce = FPL-style prototype InfoNCE, see
-    src/utils/losses/PrototypeLosses.py; both use `cls_tau` as temperature)."""
-    if cls_loss == "ce":
-        return _class_ce(logits, y, ce_index)
-    if cls_loss in ("ppp", "nce"):
-        return _prototype_batch_loss(model, h, y, ce_index, cls_loss, cls_tau)
-    return _prototype_metric_loss(model, h, y, ce_index, cls_loss, cls_margin)
-
-
-def _prototype_batch_loss(
-    model: FCLModel,
-    h: torch.Tensor,
-    y: torch.Tensor,
-    ce_index: Optional[tuple[torch.Tensor, torch.Tensor]],
-    kind: str,
-    tau: float,
-) -> torch.Tensor:
-    """ppp / nce on the classifier's prototypes. Scope of the competitors follows
-    ce-local-classes exactly like the CE and the margin losses (ce_index). Falls back to a
-    zero that stays attached to the graph when no term is defined (e.g. all prototypes
-    still zero), so callers can always add/backward it."""
-    protos = model.classifier.prototypes
-    valid = valid_prototype_mask(protos, None if ce_index is None else ce_index[0])
-    if kind == "ppp":
-        loss = ppp_loss(h, y, protos, valid, tau)
-    elif kind == "nce":
-        loss = proto_nce_loss(h, y, protos, valid, tau)
-    else:
-        raise ValueError(f"Unknown batch cls loss '{kind}'.")
-    return (h * 0.0).sum() if loss is None else loss
-
-
 @torch.no_grad()
 def provisional_prototypes(
     model: FCLModel,
@@ -209,7 +125,7 @@ def provisional_prototypes(
         sums = torch.zeros(num_classes, model.classifier.embedding_dim, device=device)
         counts = torch.zeros(num_classes, device=device)
         for x, y in _device_batches(loader, device, max_classes=num_classes):
-            _, h_shared = model.embed_both(x)
+            h_shared = model.embed(x)
             sums.index_add_(0, y, h_shared.to(sums.dtype))
             counts.index_add_(0, y, torch.ones(len(y), device=device))
         ids = [
@@ -247,265 +163,10 @@ def collect_prototype_stats(
         memory.expand(model.classifier.num_classes)
         memory.reset()
         for x, y in _device_batches(loader, device, max_classes=memory.num_classes):
-            _, h_shared = model.embed_both(x)
+            h_shared = model.embed(x)
             memory.update(h_shared, y, check_bounds=False)
     finally:
         model.train(was_training)
-
-
-@torch.no_grad()
-def prototype_geometry_metrics(
-    model: FCLModel,
-    loader: DataLoader,
-    device: torch.device,
-    known_consolidated: set,
-    prefix: str = "geo_",
-) -> dict[str, float]:
-    """Intra/inter-class diagnostics of the TRAINED client (eval mode, no gradient), on the
-    embedding the classifier actually uses (the personalised one) and on the shared one.
-    Keys: <prefix>{local,shared}_{intra_cos,margin,nn_error,leak_old,leak_old_rate} plus
-    <prefix>proto_cos_{max,mean} (prototype-to-prototype) and <prefix>defined (1.0 when the
-    sample-level numbers could be computed, else 0.0). The key set is ALWAYS the same: Flower
-    skips the whole aggregation of a round when the clients' MetricRecords have different
-    keys, so a number that is undefined for one client (no prototype yet, no old class...)
-    is reported as 0.0 and `defined` tells how many clients really measured it (the
-    federated mean of a number mixes those zeros: read it together with `defined`).
-    "Old" for the leak numbers = classes in `known_consolidated` that are ABSENT from this
-    client's training labels (the same rule as OldPrototypeState). `known_consolidated` alone
-    would be wrong: after the first round of a step it already contains the classes being
-    learned, so no sample would be left to measure (the leak numbers came out as a constant
-    0.0). Any mass of the current samples near an old prototype is interference."""
-    keys = [
-        f"{prefix}{view}_{name}"
-        for view in ("local", "shared")
-        for name in ("intra_cos", "margin", "nn_error", "leak_old", "leak_old_rate")
-    ] + [f"{prefix}proto_cos_max", f"{prefix}proto_cos_mean"]
-    zeros = {key: 0.0 for key in keys}
-    zeros[f"{prefix}defined"] = 0.0
-    measured = _prototype_geometry(model, loader, device, known_consolidated, prefix)
-    zeros.update(measured)
-    if f"{prefix}local_intra_cos" in measured:
-        zeros[f"{prefix}defined"] = 1.0
-    return zeros
-
-
-@torch.no_grad()
-def _prototype_geometry(
-    model: FCLModel,
-    loader: DataLoader,
-    device: torch.device,
-    known_consolidated: set,
-    prefix: str,
-) -> dict[str, float]:
-    model.to(device)
-    num_classes = model.classifier.num_classes
-    if num_classes == 0:
-        return {}
-    was_training = model.training
-    model.eval()
-    try:
-        hs_local, hs_shared, ys = [], [], []
-        for x, y in _device_batches(loader, device, max_classes=num_classes):
-            h_l, h_s = model.embed_both(x)
-            hs_local.append(h_l)
-            hs_shared.append(h_s)
-            ys.append(y)
-        if not ys:
-            return {}
-        y_all = torch.cat(ys)
-        protos = model.classifier.prototypes
-        present = {int(c) for c in y_all.unique().tolist()}
-        old = sorted(set(known_consolidated) - present)
-        old_ids = torch.tensor(old, dtype=torch.long, device=device) if old else None
-        out: dict[str, float] = {}
-        for name, hs in (("local", hs_local), ("shared", hs_shared)):
-            geo = embedding_geometry(torch.cat(hs), y_all, protos, old_ids)
-            for key, value in geo.items():
-                if key.startswith("proto_cos"):
-                    out[f"{prefix}{key}"] = value  # same for both views: keep one
-                else:
-                    out[f"{prefix}{name}_{key}"] = value
-        return out
-    finally:
-        model.train(was_training)
-
-
-_LR_SCALE_KEYS = ("extractor", "adapter_global", "local")
-
-
-def _build_param_groups(
-    model: FCLModel, lr: float, lr_scales: Optional[Mapping[str, float]] = None
-) -> dict[str, tuple[list, float]]:
-    """Every model parameter in exactly one named group, with its learning rate.
-
-    extractor       feature_extractor
-    adapter_global  adapter_global + incorporated adapters + shadow adapters (all shared)
-    local           adapter_local + alpha_gate + classifier.scale (never leave the client)
-
-    lr_scales multiplies the round lr per group (default 1.0 everywhere, which is
-    numerically identical to a single Adam over model.parameters()).
-    """
-    scales = {k: 1.0 for k in _LR_SCALE_KEYS}
-    for key, value in (lr_scales or {}).items():
-        if key not in scales:
-            raise ValueError(
-                f"Unknown lr scale '{key}'. Expected one of {_LR_SCALE_KEYS}."
-            )
-        scales[key] = float(value)
-    for key, value in scales.items():
-        if value <= 0.0:
-            raise ValueError(f"lr scale '{key}' must be > 0 (got {value}).")
-
-    extractor = list(model.feature_extractor.parameters())
-    shared_adapters = [
-        p
-        for module in (
-            model.adapter_global,
-            model.incorporated_adapters,
-            model.shadow_adapters,
-        )
-        for p in module.parameters()
-    ]
-    local = [
-        p
-        for module in (model.adapter_local, model.alpha_gate)
-        for p in module.parameters()
-    ] + [model.classifier.scale]
-
-    covered = {id(p) for p in extractor + shared_adapters + local}
-    missing = [n for n, p in model.named_parameters() if id(p) not in covered]
-    if missing:
-        raise RuntimeError(
-            f"Parameters not assigned to any optimizer group: {missing}. Update "
-            "_build_param_groups when adding modules to FCLModel."
-        )
-    return {
-        "extractor": (extractor, lr * scales["extractor"]),
-        "adapter_global": (shared_adapters, lr * scales["adapter_global"]),
-        "local": (local, lr * scales["local"]),
-    }
-
-
-def _build_optimizers(
-    model: FCLModel,
-    lr: float,
-    lr_scales: Optional[Mapping[str, float]],
-    split: bool,
-) -> tuple[torch.optim.Optimizer, Optional[torch.optim.Optimizer]]:
-    """split=False: one Adam over all groups. split=True: (shared optimizer, local
-    optimizer) over disjoint parameter sets."""
-    groups = _build_param_groups(model, lr, lr_scales)
-
-    def _pg(names):
-        return [
-            {"params": groups[n][0], "lr": groups[n][1]} for n in names if groups[n][0]
-        ]
-
-    if not split:
-        return torch.optim.Adam(_pg(("extractor", "adapter_global", "local"))), None
-    return (
-        torch.optim.Adam(_pg(("extractor", "adapter_global"))),
-        torch.optim.Adam(_pg(("local",))),
-    )
-
-
-def _logits_frozen_scale(classifier, h: torch.Tensor) -> torch.Tensor:
-    """Classifier logits with the learnable scale treated as a constant, so the shared
-    objective never updates a parameter that belongs to the local optimizer."""
-    return (
-        F.linear(F.normalize(h, dim=1), F.normalize(classifier.prototypes, dim=1))
-        * classifier.scale.detach()
-    )
-
-
-class LossTermProbe:
-    """Per-term diagnostics of the REAL training: the value and the gradient norm of every
-    loss term, as they enter the objective (already multiplied by their weight).
-
-    The gradient is taken with respect to the embedding the term is computed on
-    (autograd.grad on h only, so it is cheap and does not touch the encoder). It answers the
-    question the loss values cannot: which term steers the update. Reported (mean over the
-    recorded batches of the round, 0.0 when a term never ran):
-        lt_<name>        weighted value        lt_<name>_grad   weighted ||dterm/dh||_F
-    names: cls (CE / ppp / nce / margin loss), proto (L_proto), kl (per-sample KD), prd
-    (relation distillation); with split optimizers each is recorded for the shared (_sh) and
-    the local (_lo) objective. The key set depends only on the run mode, never on the client,
-    because Flower skips the aggregation when the clients' metric keys differ.
-    """
-
-    TERMS = ("cls", "proto", "kl", "prd")
-
-    def __init__(self) -> None:
-        self.names: list[str] = list(self.TERMS)
-        self._val: dict = {}
-        self._grad: dict = {}
-        self._n: dict = {}
-        self.configure(False)
-
-    def configure(self, split: bool) -> None:
-        self.names = (
-            [f"{t}_{b}" for b in ("sh", "lo") for t in self.TERMS]
-            if split
-            else list(self.TERMS)
-        )
-        self._val = {n: 0.0 for n in self.names}
-        self._grad = {n: 0.0 for n in self.names}
-        self._n = {n: 0 for n in self.names}
-
-    def record(
-        self,
-        name: str,
-        term: Optional[torch.Tensor],
-        wrt: Optional[torch.Tensor],
-        weight: float = 1.0,
-    ) -> None:
-        if (
-            term is None
-            or wrt is None
-            or name not in self._val
-            or not term.requires_grad
-            or not wrt.requires_grad
-        ):
-            return
-        weighted = term * weight
-        (g,) = torch.autograd.grad(weighted, wrt, retain_graph=True, allow_unused=True)
-        self._val[name] = self._val[name] + weighted.detach()
-        if g is not None:
-            self._grad[name] = self._grad[name] + g.norm().detach()
-        self._n[name] += 1
-
-    def summary(self, prefix: str = "lt_") -> dict[str, float]:
-        out: dict[str, float] = {}
-        for name in self.names:
-            n = max(self._n[name], 1)
-            out[f"{prefix}{name}"] = float(self._val[name]) / n
-            out[f"{prefix}{name}_grad"] = float(self._grad[name]) / n
-        return out
-
-
-@dataclass
-class OldPrototypeState:
-    """Learnable copy of the prototypes of the OLD classes for the PRD term (paper: P^t_k).
-
-    In PRD the prototypes of past classes are parameters that the relation-distillation loss
-    itself updates, so they follow the moving representation; P^{t-1}_k is the frozen snapshot
-    taken before training. The FPC client otherwise treats prototypes as server constants
-    (P^t == P^{t-1}), which can only stabilise the embedding. `student` is trained locally
-    and exported to the server (see `export_old_prototypes`), which folds it into the global
-    prototypes with an EMA (PrototypeAggregator.aggregate_old).
-
-    "Old" = known (consolidated) classes that are absent from the client's training labels:
-    samples of a present class are tied to its prototype by the CE / L_proto terms, as in the
-    paper where P_o holds only the classes of previous tasks.
-    """
-
-    class_ids: list
-    student: torch.nn.Parameter  # (K, d) P^t, trained when `learnable`, else a constant
-    teacher: torch.Tensor  # (K, d) P^{t-1}, frozen snapshot
-    init_norm: torch.Tensor  # (K,) norm of the received prototypes
-    learnable: bool = (
-        True  # False: only restricts the PRD to the old classes (prd_old_only)
-    )
 
 
 def _local_label_set(
@@ -518,47 +179,6 @@ def _local_label_set(
     for batch in loader:
         labels.update(int(c) for c in batch[1].unique().tolist())
     return labels
-
-
-def make_old_prototype_state(
-    model: FCLModel,
-    known_sorted: Sequence[int],
-    local_labels: set,
-    learnable: bool = True,
-) -> OldPrototypeState:
-    protos = model.classifier.prototypes
-    ids = [
-        c
-        for c in known_sorted
-        if c not in local_labels and c < protos.shape[0] and float(protos[c].norm()) > 0
-    ]
-    init = protos[ids].detach().clone()
-    return OldPrototypeState(
-        class_ids=ids,
-        student=torch.nn.Parameter(init.clone(), requires_grad=learnable),
-        teacher=init,
-        init_norm=init.norm(dim=1),
-        learnable=learnable,
-    )
-
-
-@torch.no_grad()
-def export_old_prototypes(
-    state: OldPrototypeState,
-) -> tuple[torch.Tensor, torch.Tensor, float]:
-    """(class ids, learned prototypes, drift). The learned vectors are rescaled to the norm
-    of the received ones: the loss only sees cosines, so the norm is free to wander, and the
-    server averages in the same raw space as its prototypes. drift = mean(1 - cos(learned,
-    received)), a diagnostic of how far the PRD moved the old prototypes."""
-    learned = state.student.detach()
-    unit = learned / learned.norm(dim=1, keepdim=True).clamp_min(1e-12)
-    restored = unit * state.init_norm.unsqueeze(1)
-    drift = float((1.0 - (unit * F.normalize(state.teacher, dim=1)).sum(dim=1)).mean())
-    return (
-        torch.tensor(state.class_ids, dtype=torch.long),
-        restored.cpu(),
-        drift,
-    )
 
 
 @torch.no_grad()
@@ -596,8 +216,8 @@ def compute_old_prototype_drift(
     try:
         h0, h1, ys = [], [], []
         for x, y in _device_batches(loader, device, max_classes=num_classes):
-            h0.append(start_model.embed_both(x)[1])
-            h1.append(model.embed_both(x)[1])
+            h0.append(start_model.embed(x))
+            h1.append(model.embed(x))
             ys.append(y)
     finally:
         model.train(was_training)
@@ -621,26 +241,6 @@ def compute_old_prototype_drift(
     return torch.tensor(old, dtype=torch.long), sum_delta.cpu(), mass.cpu()
 
 
-def _prd_kwargs(
-    state: Optional[OldPrototypeState],
-    h_shared: Optional[torch.Tensor],
-    learn: bool = True,
-) -> dict:
-    """Extra `_kd_term` arguments for the learnable old prototypes. learn=False (the local
-    branch of the split step) keeps the prototypes but cuts their gradient: they live in the
-    shared space, only the shared embedding is allowed to move them."""
-    if state is None:
-        return {}
-    # a constant (old-only) reference keeps the embedding the PRD always used; only the
-    # learnable prototypes live in, and are moved through, the shared embedding space
-    use_shared = learn and state.learnable
-    return dict(
-        prd_prototypes_student=state.student if learn else state.student.detach(),
-        prd_prototypes_teacher=state.teacher,
-        h_prd=h_shared if use_shared else None,
-    )
-
-
 def _kd_term(
     model: FCLModel,
     h: torch.Tensor,
@@ -650,38 +250,16 @@ def _kd_term(
     kd_temperature: float,
     kd_scale_mode: str = "const",
     kd_logit_scale: float = 1.0,
-    prd_prototypes_student: Optional[torch.Tensor] = None,
-    prd_prototypes_teacher: Optional[torch.Tensor] = None,
-    h_prd: Optional[torch.Tensor] = None,
     prd_reduction: str = "sum",
     prd_weight: float = 1.0,
-    probe: Optional[LossTermProbe] = None,
-    probe_weight: float = 1.0,
-    probe_suffix: str = "",
 ) -> Optional[torch.Tensor]:
-    """One KD term. kd_mode: "embedding_mse" | "kl" (per-sample distribution over the old
-    prototypes) | "prd" (per-prototype distribution over the batch, PRD) | "kl+prd" (sum).
-    For the similarity-based modes the logit scale of the distributions is set by
-    kd_scale_mode:
-      const   teacher and student both use kd_logit_scale (default; with 1.0 this is the
-              previous behaviour, with ~20 the distributions match the classifier's);
-      local   both use the classifier's own learned scale, detached (strength then varies
-              per client and over the rounds, because the scale is local and trained);
-      hybrid  teacher: kd_logit_scale, student: local scale (kept for comparison only: it
-              adds a sharpness-matching term whenever the local scale drifts away from
-              kd_logit_scale).
-    For the PRD modes, `prd_prototypes_student` / `prd_prototypes_teacher` (K, d) are the
-    paper's P^t_k / P^{t-1}_k (row k = same class). Default (None): the student uses the
-    classifier's prototypes of `known_sorted` and the teacher reuses them, i.e. P^t = P^{t-1},
-    which is what happens when the prototypes are server constants (see
-    relation_distillation_loss). `h_prd` is the student embedding of the PRD term when it
-    must differ from `h` (the learnable old prototypes live in the SHARED embedding space,
-    so the PRD term is evaluated on the shared embedding, see OldPrototypeState).
-    `prd_reduction` ("sum" | "mean" over the old prototypes) and `prd_weight` (multiplies the
-    PRD term only; the caller's lambda_kd then weights KL + prd_weight * PRD, so the PRD
-    weight is lambda_kd * prd_weight and the KL one stays lambda_kd). `probe` records the
-    KL and PRD components with `probe_weight` (the caller's lambda) as `kl`/`prd` + suffix.
-    """
+    """One KD term on the SHARED embedding. kd_mode: "embedding_mse" | "kl" (per-sample
+    distribution over the old prototypes) | "prd" (per-prototype distribution over the batch)
+    | "kl+prd" (sum). For the similarity-based modes kd_scale_mode sets the logit scale of
+    teacher and student: "const" (kd_logit_scale for both), "local" (the classifier's learned
+    scale, detached) or "hybrid" (teacher const, student local). `prd_reduction` ("sum" |
+    "mean" over the old prototypes) and `prd_weight` act on the PRD term only. The old
+    prototypes are server constants, so student and teacher reuse them."""
     if kd_mode == "embedding_mse":
         return distillation_loss(h, h_teacher)
     if kd_scale_mode == "const":
@@ -699,245 +277,378 @@ def _kd_term(
             if len(known_sorted) >= 2
             else None
         )
-        kl_term = distillation_loss_kl(
+        terms.append(
+            distillation_loss_kl(
+                h,
+                h_teacher,
+                reference,
+                temperature=kd_temperature,
+                scale_student=s_student,
+                scale_teacher=s_teacher,
+            )
+        )
+    if kd_mode in ("prd", "kl+prd"):
+        reference = (
+            model.classifier.prototypes[known_sorted]
+            if len(known_sorted) >= 1
+            else None
+        )
+        prd_term = relation_distillation_loss(
             h,
             h_teacher,
             reference,
-            temperature=kd_temperature,
-            scale_student=s_student,
-            scale_teacher=s_teacher,
-        )
-        if probe is not None:
-            probe.record(f"kl{probe_suffix}", kl_term, h, probe_weight)
-        terms.append(kl_term)
-    if kd_mode in ("prd", "kl+prd"):
-        # PRD needs a single old prototype, unlike the per-sample KL (>= 2)
-        if prd_prototypes_student is not None:
-            reference = prd_prototypes_student
-        else:
-            reference = (
-                model.classifier.prototypes[known_sorted]
-                if len(known_sorted) >= 1
-                else None
-            )
-        h_student_prd = h if h_prd is None else h_prd
-        prd_term = relation_distillation_loss(
-            h_student_prd,
-            h_teacher,
-            reference,
-            prd_prototypes_teacher,
+            None,
             temperature=kd_temperature,
             scale_student=s_student,
             scale_teacher=s_teacher,
             reduction=prd_reduction,
         )
-        if probe is not None:
-            probe.record(
-                f"prd{probe_suffix}", prd_term, h_student_prd, probe_weight * prd_weight
-            )
         if prd_term is not None:
-            prd_term = prd_term * prd_weight
-        terms.append(prd_term)
+            terms.append(prd_term * prd_weight)
     terms = [t for t in terms if t is not None]
-    if not terms:
-        return None
-    return sum(terms)
+    return sum(terms) if terms else None
 
 
-def _split_train_step(
+def _build_optimizer(
+    model: FCLModel, lr: float, lr_scales: Optional[Mapping[str, float]] = None
+) -> torch.optim.Optimizer:
+    """One Adam over every trainable parameter, in three groups with their own lr scale:
+
+    extractor       feature_extractor (shared, FedAvg'd)
+    adapter_global  adapter_global    (shared, FedAvg'd)
+    local           the NEWEST local extractor + classifier.scale (never leave the client)
+
+    Frozen local extractors and incorporated blocks have requires_grad=False and are left out.
+    Every parameter must belong to a group (or be frozen on purpose); a module added to
+    FCLModel without being registered here raises instead of silently not training."""
+    scales = {k: 1.0 for k in _LR_SCALE_KEYS}
+    for key, value in (lr_scales or {}).items():
+        if key not in scales:
+            raise ValueError(
+                f"Unknown lr scale '{key}'. Expected one of {_LR_SCALE_KEYS}."
+            )
+        if float(value) <= 0.0:
+            raise ValueError(f"lr scale '{key}' must be > 0 (got {value}).")
+        scales[key] = float(value)
+    extractor = list(model.feature_extractor.parameters())
+    adapter = list(model.adapter_global.parameters())
+    local = [model.classifier.scale] + [
+        p for p in model.der_branch.parameters() if p.requires_grad
+    ]
+    frozen = list(model.global_der.parameters()) + [
+        p for p in model.der_branch.parameters() if not p.requires_grad
+    ]
+    covered = {id(p) for p in extractor + adapter + local + frozen}
+    missing = [n for n, p in model.named_parameters() if id(p) not in covered]
+    if missing:
+        raise RuntimeError(
+            f"Parameters not assigned to any optimizer group: {missing}. Update "
+            "_build_optimizer when adding modules to FCLModel."
+        )
+    groups = (
+        (extractor, lr * scales["extractor"]),
+        (adapter, lr * scales["adapter_global"]),
+        (local, lr * scales["local"]),
+    )
+    return torch.optim.Adam([{"params": p, "lr": r} for p, r in groups if p])
+
+
+@torch.no_grad()
+def refresh_local_prototypes(
+    model: FCLModel, batches: list, class_ids: Sequence[int]
+) -> list[int]:
+    """Recompute, for `class_ids`, the prototypes of EVERY local block with the current
+    extractors (eval mode) and mark the blocks as owned. Frozen blocks give the same values
+    every time, the newest one follows the module while it trains. Prototypes of classes that
+    are not refreshed are never touched: those of older modules stay exact. Returns the class
+    ids that had data."""
+    clf = model.classifier
+    n_blocks = model.der_branch.num_modules
+    if n_blocks == 0 or not class_ids:
+        return []
+    was_training = model.training
+    model.eval()
+    try:
+        device = clf.prototypes.device
+        sums = [torch.zeros(clf.num_classes, d, device=device) for d in clf.local_dims]
+        counts = torch.zeros(clf.num_classes, device=device)
+        for x, y in batches:
+            _, zs = model.embed_der(x)
+            for j in range(n_blocks):
+                sums[j].index_add_(0, y, zs[j].to(sums[j].dtype))
+            counts.index_add_(0, y, torch.ones(len(y), device=device))
+    finally:
+        model.train(was_training)
+    ids = [c for c in class_ids if c < clf.num_classes and counts[c] > 0]
+    if not ids:
+        return []
+    idx = torch.tensor(ids, dtype=torch.long, device=device)
+    for j in range(n_blocks):
+        clf.set_local_prototypes(j, idx, sums[j][idx] / counts[idx].unsqueeze(1))
+    if clf.score_mode == "typ":
+        _refresh_cosine_stats(model, batches, idx, n_blocks)
+    return ids
+
+
+@torch.no_grad()
+def _refresh_cosine_stats(
+    model: FCLModel, batches: list, idx: torch.Tensor, n_blocks: int
+):
+    """(mean, std) of the cosine of each class's own samples with its prototype, per block
+    (the shared block included when the class has a server prototype)."""
+    clf = model.classifier
+    was_training = model.training
+    model.eval()
+    try:
+        C = clf.num_classes
+        dev = clf.prototypes.device
+        s1 = [torch.zeros(C, device=dev) for _ in range(n_blocks + 1)]
+        s2 = [torch.zeros(C, device=dev) for _ in range(n_blocks + 1)]
+        cnt = torch.zeros(C, device=dev)
+        for x, y in batches:
+            h, zs = model.embed_der(x)
+            feats = [h] + list(zs[:n_blocks])
+            protos = [clf.prototypes] + [
+                clf.local_prototypes(j) for j in range(n_blocks)
+            ]
+            for b, (f, p) in enumerate(zip(feats, protos)):
+                cos = (F.normalize(f, dim=1) * F.normalize(p[y], dim=1)).sum(1)
+                s1[b].index_add_(0, y, cos)
+                s2[b].index_add_(0, y, cos * cos)
+            cnt.index_add_(0, y, torch.ones(len(y), device=dev))
+    finally:
+        model.train(was_training)
+    c = cnt[idx].clamp_min(1)
+    for b in range(n_blocks + 1):
+        mean = s1[b][idx] / c
+        std = (s2[b][idx] / c - mean**2).clamp_min(0).sqrt()
+        stats = torch.stack([mean, std], dim=1)
+        if b == 0:
+            has_proto = clf.prototypes[idx].norm(dim=1) > 0
+            if bool(has_proto.any()):
+                clf.set_stats(-1, idx[has_proto], stats[has_proto])
+        else:
+            clf.set_stats(b - 1, idx, stats)
+
+
+@torch.no_grad()
+def collect_global_block_stats(
+    model: FCLModel, batches: list, class_ids: Sequence[int]
+) -> dict:
+    """Per incorporated block g: (class sums, counts, ids) over the local data, to be
+    averaged by the server into the block's global prototypes. The blocks are frozen, so
+    these statistics are stationary and only second-order-free sums leave the client."""
+    if not model.global_der_dims or not class_ids:
+        return {}
+    was = model.training
+    model.eval()
+    try:
+        C = model.classifier.num_classes
+        dev = model.classifier.prototypes.device
+        sums = [torch.zeros(C, d, device=dev) for d in model.global_der_dims]
+        counts = torch.zeros(C, device=dev)
+        for x, y in batches:
+            for g, z in enumerate(model.global_blocks(x)):
+                sums[g].index_add_(0, y, z.to(sums[g].dtype))
+            counts.index_add_(0, y, torch.ones(len(y), device=dev))
+    finally:
+        model.train(was)
+    ids = [c for c in class_ids if c < C and counts[c] > 0]
+    if not ids:
+        return {}
+    idx = torch.tensor(ids, dtype=torch.long, device=dev)
+    return {
+        g: (sums[g][idx].cpu(), counts[idx].cpu(), idx.cpu())
+        for g in range(len(model.global_der_dims))
+    }
+
+
+@torch.no_grad()
+def der_block_quality(
+    model: FCLModel, batches: list, class_ids: Sequence[int]
+) -> float:
+    """Nearest-prototype accuracy of the NEWEST local block alone on the local training data
+    of `class_ids` (how well the block separates the classes it was trained on). Used by the
+    server to pick among simultaneous proposals; not a generalisation estimate."""
+    clf = model.classifier
+    j = len(clf.local_dims) - 1
+    ids = [c for c in class_ids if c < clf.num_classes and bool(clf.owned[c, j])]
+    if j < 0 or len(ids) < 2:
+        return 0.0
+    was = model.training
+    model.eval()
+    try:
+        protos = F.normalize(clf.local_prototypes(j)[ids], dim=1)
+        lut = {c: i for i, c in enumerate(ids)}
+        hit = n = 0
+        for x, y in batches:
+            keep = torch.tensor([int(c) in lut for c in y.tolist()], device=y.device)
+            if not bool(keep.any()):
+                continue
+            _, zs = model.embed_der(x[keep])
+            pred = (F.normalize(zs[j], dim=1) @ protos.t()).argmax(1)
+            tgt = torch.tensor([lut[int(c)] for c in y[keep].tolist()], device=y.device)
+            hit += int((pred == tgt).sum())
+            n += int(keep.sum())
+    finally:
+        model.train(was)
+    return hit / max(n, 1)
+
+
+def vote_on_der_block(
+    model: FCLModel,
+    candidate: dict,
+    train_batches: list,
+    valloader,
+    device: torch.device,
+    vote_margin: float,
+) -> tuple[float, float, float]:
+    """Vote on a candidate DER block: validation accuracy WITHOUT vs WITH the candidate
+    attached as an extra global block. Nothing is trained and nothing is kept: the block is
+    detached afterwards, so the two arms differ only by the candidate. The voter computes the
+    candidate's prototypes for the classes it holds data of (its own training split); the
+    other classes do not own the block and score without it, as everywhere else.
+    Returns (vote, acc_before, acc_after)."""
+    from torch import nn
+
+    _, acc_before = test_fn(model, valloader, device)
+    width = int(candidate["width"])
+    module = model.der_branch.factory(width).to(device)
+    module.load_state_dict(candidate["state"])
+    module.eval()
+    for p_ in module.parameters():
+        p_.requires_grad_(False)
+
+    clf = model.classifier
+    sums = torch.zeros(clf.num_classes, width, device=device)
+    counts = torch.zeros(clf.num_classes, device=device)
+    with torch.no_grad():
+        for x, y in train_batches:
+            z = module(x)
+            sums.index_add_(0, y, z)
+            counts.index_add_(0, y, torch.ones(len(y), device=device))
+    ids = (counts > 0).nonzero().flatten()
+    g = clf.add_global_block(width)
+    clf.set_global_block_prototypes(g, sums[ids] / counts[ids].unsqueeze(1), ids)
+    model.global_der = nn.ModuleList(list(model.global_der) + [module])
+    model.global_der_dims = list(model.global_der_dims) + [width]
+    try:
+        _, acc_after = test_fn(model, valloader, device)
+    finally:
+        clf.drop_last_global_block()
+        model.global_der = nn.ModuleList(list(model.global_der)[:-1])
+        model.global_der_dims = list(model.global_der_dims)[:-1]
+    vote = float(acc_after - acc_before > vote_margin)
+    return vote, float(acc_before), float(acc_after)
+
+
+def der_refresh_ids(model: FCLModel, local_labels: set) -> list[int]:
+    """Local classes whose local prototypes must be (re)computed this round: those that no
+    local block owns yet, and those owned by the NEWEST block (still trainable)."""
+    clf = model.classifier
+    if len(clf.local_dims) == 0:
+        return sorted(local_labels)
+    last = len(clf.local_dims) - 1
+    out = []
+    for c in sorted(local_labels):
+        if c >= clf.num_classes:
+            continue
+        row = clf.owned[c]
+        if (not bool(row.any())) or bool(row[last]):
+            out.append(c)
+    return out
+
+
+def _der_train_step(
     model: FCLModel,
     x: torch.Tensor,
     y: torch.Tensor,
     memory: PrototypeMemory,
-    opt_g: torch.optim.Optimizer,
-    opt_l: torch.optim.Optimizer,
+    optimizer: torch.optim.Optimizer,
     *,
     ce_index,
     known_consolidated: set,
     known_sorted: list,
-    lambda_proto_shared: float,
-    lambda_proto_local: float,
-    lambda_kd_local: float,
-    lambda_kd_shared: float,
+    lambda_proto: float,
+    lambda_kd: float,
     embed_global: Optional[Callable],
     kd_mode: str,
     kd_temperature: float,
+    kd_scale_mode: str,
+    kd_logit_scale: float,
+    prd_reduction: str,
+    prd_weight: float,
     proximal_mu: float,
     prox_params: list,
     prox_ref: list,
-    lambda_mofe: float,
-    mofe_margin: float,
-    kd_scale_mode: str = "const",
-    kd_logit_scale: float = 1.0,
-    cls_loss: str = "ce",
-    cls_margin: float = 0.2,
-    cls_tau: float = 0.1,
-    prd_state: Optional[OldPrototypeState] = None,
-    prd_reduction: str = "sum",
-    prd_weight: float = 1.0,
-    probe: Optional[LossTermProbe] = None,
+    own_ids: Sequence[int],
+    old_ids: Sequence[int],
+    aux_head: Optional[torch.nn.Module],
+    lambda_aux: float,
+    lambda_margin: float,
+    margin: float,
+    lambda_shared_ce: float = 0.0,
 ) -> Optional[torch.Tensor]:
-    """One optimisation step with two disjoint objectives.
+    """One step of the DER-like local branch.
 
-        L_g = CE(h_g) + lambda_proto_shared * L_proto(h_g) [+ lambda_kd_shared * KD]
-              [+ mu/2 * ||w - w_round_start||^2]            -> opt_g (shared params)
-        L_l = CE(h_l) + lambda_proto_local  * L_proto(h_l) [+ lambda_kd_local  * KD]
-                                                            -> opt_l (local params)
+        L = CE(scores over all classes)           final scores = mean over OWNED blocks
+          + lambda_proto  * L_proto(h_shared)     shared embedding vs the server prototypes
+          + lambda_aux    * L_aux(z_newest)       newest block separates this step's classes
+          + lambda_margin * L_margin(scores)      true class beats the hardest OLD class
+          + lambda_kd     * KD(h_shared, teacher) shared branch stays close to the round start
+          [+ mu/2 ||w - w_round_start||^2]
 
-    h_l is built from detached shared features (FCLModel.embed_split), so the two
-    backward passes touch disjoint parameters. With a shadow adapter on probation the
-    paired CE / MoFe hinge acts on the shared side (the shadow adapter is a shared module).
-    Returns the (detached) sum of both losses, or None on the cold-start skip.
+    Trainable: shared extractor + adapter_global (FedAvg'd), the NEWEST local extractor and
+    the classifier scale. Frozen local extractors cannot change.
     """
-    has_shadow = len(model.shadow_adapters) > 0
-    h_g, h_g_with, h_l = model.embed_split(x, with_shadow=has_shadow)
-    memory.update(h_g, y, check_bounds=False)  # h_g is the deployed shared embedding
+    h_shared, g_blocks, z_blocks = model.embed_blocks(x)
+    memory.update(
+        h_shared, y, check_bounds=False
+    )  # the server only sees the shared block
     if model.classifier.num_classes == 0:
-        return None  # cold start: only statistics
-
-    protos = model.classifier.prototypes
-    opt_g.zero_grad()
-    opt_l.zero_grad()
-
-    # ---- shared objective -------------------------------------------------------
-    ce_g = _cls_loss(
-        model,
-        h_g,
-        y,
-        _logits_frozen_scale(model.classifier, h_g),
-        ce_index,
-        cls_loss,
-        cls_margin,
-        cls_tau,
+        return None
+    optimizer.zero_grad()
+    logits = model.classifier(h_shared, z_blocks, g_blocks)
+    loss = _class_ce(logits, y, ce_index)
+    if lambda_shared_ce > 0.0 and len(z_blocks) > 0:
+        # The shared branch must also work ALONE (it is what the server evaluates and what
+        # classes absent from this client rely on). When the shared block is down-weighted or
+        # left out of the combined score it would receive no classification gradient, so it
+        # gets its own cross-entropy over the shared-only scores.
+        loss = loss + lambda_shared_ce * _class_ce(
+            model.classifier(h_shared, None, g_blocks), y, ce_index
+        )
+    lp = prototype_alignment_loss(
+        h_shared, y, model.classifier.prototypes, known_consolidated
     )
-    lp_g = prototype_alignment_loss(h_g, y, protos, known_consolidated)
-    if probe is not None:
-        probe.record("cls_sh", ce_g, h_g)
-        probe.record("proto_sh", lp_g, h_g, lambda_proto_shared)
-    if has_shadow:
-        ce_with = _cls_loss(
+    if lp is not None:
+        loss = loss + lambda_proto * lp
+    if lambda_aux > 0.0 and aux_head is not None and len(own_ids) > 1:
+        loss = loss + lambda_aux * block_aux_loss(z_blocks[-1], y, aux_head, own_ids)
+    if lambda_margin > 0.0 and len(old_ids) > 0:
+        loss = loss + lambda_margin * old_margin_loss(logits, y, old_ids, margin)
+    if embed_global is not None and lambda_kd > 0.0:
+        kd = _kd_term(
             model,
-            h_g_with,
-            y,
-            _logits_frozen_scale(model.classifier, h_g_with),
-            ce_index,
-            cls_loss,
-            cls_margin,
-            cls_tau,
+            h_shared,
+            embed_global(x),
+            known_sorted,
+            kd_mode,
+            kd_temperature,
+            kd_scale_mode,
+            kd_logit_scale,
+            prd_reduction,
+            prd_weight,
         )
-        loss_g = 0.5 * (ce_g + ce_with)
-        if lambda_mofe > 0.0:
-            loss_g = loss_g + lambda_mofe * F.relu(
-                ce_with - ce_g.detach() + mofe_margin
-            )
-        lp_with = prototype_alignment_loss(h_g_with, y, protos, known_consolidated)
-        if lp_g is not None and lp_with is not None:
-            loss_g = loss_g + lambda_proto_shared * 0.5 * (lp_g + lp_with)
-        elif lp_g is not None:
-            loss_g = loss_g + lambda_proto_shared * lp_g
-    else:
-        loss_g = ce_g
-        if lp_g is not None:
-            loss_g = loss_g + lambda_proto_shared * lp_g
-
-    # ---- local objective ---------------------------------------------------------
-    ce_l = _cls_loss(
-        model, h_l, y, model.classifier(h_l), ce_index, cls_loss, cls_margin, cls_tau
-    )
-    loss_l = ce_l
-    lp_l = prototype_alignment_loss(h_l, y, protos, known_consolidated)
-    if probe is not None:
-        probe.record("cls_lo", ce_l, h_l)
-        probe.record("proto_lo", lp_l, h_l, lambda_proto_local)
-    if lp_l is not None:
-        loss_l = loss_l + lambda_proto_local * lp_l
-
-    # ---- knowledge distillation (teacher: frozen shared branch of the step) -----
-    if embed_global is not None and (lambda_kd_local > 0.0 or lambda_kd_shared > 0.0):
-        h_teacher = embed_global(x)
-        if lambda_kd_shared > 0.0:
-            kd_g = _kd_term(
-                model,
-                h_g,
-                h_teacher,
-                known_sorted,
-                kd_mode,
-                kd_temperature,
-                kd_scale_mode,
-                kd_logit_scale,
-                prd_reduction=prd_reduction,
-                prd_weight=prd_weight,
-                probe=probe,
-                probe_weight=lambda_kd_shared,
-                probe_suffix="_sh",
-                **_prd_kwargs(prd_state, h_g),
-            )
-            if kd_g is not None:
-                loss_g = loss_g + lambda_kd_shared * kd_g
-        if lambda_kd_local > 0.0:
-            kd_l = _kd_term(
-                model,
-                h_l,
-                h_teacher,
-                known_sorted,
-                kd_mode,
-                kd_temperature,
-                kd_scale_mode,
-                kd_logit_scale,
-                prd_reduction=prd_reduction,
-                prd_weight=prd_weight,
-                probe=probe,
-                probe_weight=lambda_kd_local,
-                probe_suffix="_lo",
-                **_prd_kwargs(prd_state, None, learn=False),
-            )
-            if kd_l is not None:
-                loss_l = loss_l + lambda_kd_local * kd_l
-
+        if kd is not None:
+            loss = loss + lambda_kd * kd
     if proximal_mu > 0.0:
-        prox = sum((p - r).pow(2).sum() for p, r in zip(prox_params, prox_ref))
-        loss_g = loss_g + 0.5 * proximal_mu * prox
-
-    loss_g.backward()
-    loss_l.backward()
-    opt_g.step()
-    opt_l.step()
-    return (loss_g + loss_l).detach()
-
-
-# Function to load data -- With sintetic data for testing purposes
-def load_data(
-    partition_id: int,
-    num_partitions: int,
-    input_dim: int,
-    num_classes_total: int,
-    batch_size: int,
-    n_samples: int = 200,
-):
-    torch.manual_seed(partition_id)
-    classes_per_client = max(2, num_classes_total // num_partitions)
-    start = (partition_id * classes_per_client) % num_classes_total
-    client_classes = [
-        (start + i) % num_classes_total for i in range(classes_per_client)
-    ]
-
-    y = torch.tensor(
-        [client_classes[i % len(client_classes)] for i in range(n_samples)]
-    )
-    class_centers = (
-        torch.randn(
-            num_classes_total, input_dim, generator=torch.Generator().manual_seed(0)
+        loss = loss + 0.5 * proximal_mu * sum(
+            (p - r).pow(2).sum() for p, r in zip(prox_params, prox_ref)
         )
-        * 3.0
-    )
-    X = torch.randn(n_samples, input_dim) + class_centers[y]
-
-    dataset = TensorDataset(X, y)
-    n_train = int(0.8 * n_samples)
-    train_ds, val_ds = random_split(dataset, [n_train, n_samples - n_train])
-    trainloader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
-    valloader = DataLoader(val_ds, batch_size=batch_size)
-    return trainloader, valloader, client_classes
+    loss.backward()
+    optimizer.step()
+    return loss.detach()
 
 
 def train_fn(
@@ -949,65 +660,31 @@ def train_fn(
     device: torch.device,
     known_consolidated: Optional[set] = None,
     lambda_proto: float = 1.0,
-    lambda_kd: float = 0.5,
+    lambda_kd: float = 0.0,
     kd_mode: str = "kl",
     kd_temperature: float = 2.0,
-    frozen_embed_fn: Optional[Callable] = None,
+    frozen_embed_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     proximal_mu: float = 0.0,
-    lambda_mofe: float = 0.5,
-    mofe_margin: float = 0.0,
     local_class_ids: Optional[Sequence[int]] = None,
     proto_prepass: bool = False,
     lr_scales: Optional[Mapping[str, float]] = None,
-    split_optimizers: bool = False,
-    lambda_proto_shared: Optional[float] = None,
-    lambda_proto_local: Optional[float] = None,
-    lambda_kd_shared: float = 0.0,
     kd_scale_mode: str = "const",
     kd_logit_scale: float = 1.0,
-    cls_loss: str = "ce",
-    cls_margin: float = 0.2,
-    cls_tau: float = 0.1,
-    prd_learn_protos: bool = False,
-    prd_proto_lr: Optional[float] = None,
-    prd_out: Optional[dict] = None,
     prd_reduction: str = "sum",
     prd_weight: float = 1.0,
-    loss_probe: Optional[LossTermProbe] = None,
-    prd_old_only: bool = False,
+    der_cfg: Optional[Mapping] = None,
 ) -> float:
-    """`local_class_ids`: when given, the CE is restricted to those classes (flag
-    ce-local-classes). `proto_prepass`: build provisional local prototypes for classes
-    without a server prototype before the first step (flag proto-prepass).
+    """Local training of one round. Returns the mean loss.
 
-    `lr_scales`: per-group multipliers of `lr` (keys: extractor, adapter_global, local).
-    `split_optimizers`: two optimizers/objectives (see _split_train_step); it needs the
-    local adapter and is otherwise ignored. In that mode `lambda_kd` is the weight of the
-    KD term on the LOCAL embedding and `lambda_kd_shared` the one on the SHARED embedding;
-    `lambda_proto_shared/local` default to `lambda_proto`.
-    `kd_scale_mode` / `kd_logit_scale`: logit scale of the KL distillation (see _kd_term).
-    `cls_loss` / `cls_margin` / `cls_tau`: classification objective, "ce" (default), a margin
-    loss on the prototypes ("triplet" / "contrastive", see _prototype_metric_loss) or a
-    batch-aware intra+inter-class objective ("ppp" / "nce" with temperature `cls_tau`, see
-    _prototype_batch_loss). `kd_mode` also accepts "prd" and "kl+prd" (see _kd_term).
-    `prd_learn_protos`: the prototypes of the old classes become learnable (see
-    OldPrototypeState), moved by the PRD term evaluated on the SHARED embedding, with an Adam
-    group of learning rate `prd_proto_lr` (default `lr`). Needs kd_mode in {prd, kl+prd}; it
-    is inactive while there is no KD teacher, and in the split mode only the shared KD term
-    (lambda_kd_shared > 0) moves them. When active and `prd_out` is a dict, it is filled with
-    {"class_ids", "prototypes", "num_samples", "drift"} for the upload to the server.
-    `prd_reduction` ("sum" | "mean" over the old prototypes) and `prd_weight` (relative to
-    lambda_kd, PRD term only) control the magnitude of the PRD term. `loss_probe` records the
-    value and the embedding-gradient norm of every loss term (see LossTermProbe); off by
-    default, and it never changes the training.
-    `prd_old_only`: the PRD term uses only the known classes that are ABSENT from the client's
-    training labels (the paper's P_o: classes of previous tasks), with constant prototypes,
-    instead of every known class (which also freezes the relations of the classes being
-    learned). The KL term is unaffected. Implied when `prd_learn_protos` is on."""
-    if cls_loss not in VALID_CLS_LOSSES:
-        raise ValueError(
-            f"Unknown cls_loss '{cls_loss}'. Expected one of {VALID_CLS_LOSSES}."
-        )
+    `known_consolidated`   classes the server already has a prototype for.
+    `frozen_embed_fn`      KD teacher (shared embedding); None -> snapshot of the model now.
+    `local_class_ids`      when given, the CE only sees these classes (flag ce-local-classes).
+    `proto_prepass`        write provisional prototypes for classes the server has not seen.
+    `der_cfg`              lambda_aux, lambda_margin, margin, lambda_kd (override),
+                           lambda_shared_ce (CE of the shared branch alone, default 1.0).
+    With local extractors present, the prototypes of the classes the newest block owns are
+    refreshed at the start of every epoch (they move with the block) and once more at the
+    end; prototypes owned by frozen blocks are never touched."""
     if kd_mode not in VALID_KD_MODES:
         raise ValueError(
             f"Invalid kd_mode: {kd_mode}. Must be one of {VALID_KD_MODES}."
@@ -1016,421 +693,94 @@ def train_fn(
         raise ValueError(
             f"Invalid prd_reduction: {prd_reduction}. Must be 'sum' or 'mean'."
         )
-    if (prd_learn_protos or prd_old_only) and kd_mode not in ("prd", "kl+prd"):
-        raise ValueError(
-            "prd_learn_protos / prd_old_only need kd_mode 'prd' or 'kl+prd' "
-            f"(got '{kd_mode}'): they act on the PRD term."
-        )
+    cfg = dict(der_cfg or {})
+    lambda_kd = float(cfg.get("lambda_kd", lambda_kd))
 
     model.to(device)
     model.train()
     known_consolidated = known_consolidated or set()
     known_sorted = sorted(known_consolidated)
-
-    split_active = bool(split_optimizers and model.use_local_adapter)
-    if loss_probe is not None:
-        loss_probe.configure(split_active)
-    use_kd = lambda_kd > 0.0 or (split_active and lambda_kd_shared > 0.0)
     embed_global = None
-    if use_kd:
+    if lambda_kd > 0.0:
         embed_global = (
             frozen_embed_fn
             if frozen_embed_fn is not None
             else model.frozen_global_embed_fn()
         )
-
     prox_params, prox_ref = [], []
     if proximal_mu > 0.0:
         prox_params = model.global_branch_parameters()
         prox_ref = [p.detach().clone() for p in prox_params]
 
-    optmizer, opt_local = _build_optimizers(model, lr, lr_scales, split_active)
-    lp_shared = lambda_proto if lambda_proto_shared is None else lambda_proto_shared
-    lp_local = lambda_proto if lambda_proto_local is None else lambda_proto_local
-    running_loss, n_batches = (
-        0.0,
-        0,
-    )  # running_loss becomes a device tensor (no per-step sync)
+    optimizer = _build_optimizer(model, lr, lr_scales)
     memory.expand(model.classifier.num_classes)
     ce_index = _build_ce_index(local_class_ids, model.classifier.num_classes, device)
     if proto_prepass:
         provisional_prototypes(model, trainloader, device, known_consolidated)
 
-    prd_state: Optional[OldPrototypeState] = None
-    if (prd_learn_protos or prd_old_only) and use_kd and known_sorted:
-        prd_state = make_old_prototype_state(
-            model,
-            known_sorted,
-            _local_label_set(trainloader, local_class_ids),
-            learnable=prd_learn_protos,
-        )
-        if prd_learn_protos and prd_state.class_ids:
-            optmizer.add_param_group(
-                {
-                    "params": [prd_state.student],
-                    "lr": lr if prd_proto_lr is None else float(prd_proto_lr),
-                }
-            )
-
-    for _ in range(epochs):
-        for x, y in _device_batches(
-            trainloader, device, max_classes=memory.num_classes
-        ):
-            if split_active:
-                step_loss = _split_train_step(
-                    model,
-                    x,
-                    y,
-                    memory,
-                    optmizer,
-                    opt_local,
-                    ce_index=ce_index,
-                    known_consolidated=known_consolidated,
-                    known_sorted=known_sorted,
-                    lambda_proto_shared=lp_shared,
-                    lambda_proto_local=lp_local,
-                    lambda_kd_local=lambda_kd,
-                    lambda_kd_shared=lambda_kd_shared,
-                    embed_global=embed_global,
-                    kd_mode=kd_mode,
-                    kd_temperature=kd_temperature,
-                    proximal_mu=proximal_mu,
-                    prox_params=prox_params,
-                    prox_ref=prox_ref,
-                    lambda_mofe=lambda_mofe,
-                    mofe_margin=mofe_margin,
-                    kd_scale_mode=kd_scale_mode,
-                    kd_logit_scale=kd_logit_scale,
-                    cls_loss=cls_loss,
-                    cls_margin=cls_margin,
-                    cls_tau=cls_tau,
-                    prd_state=prd_state,
-                    prd_reduction=prd_reduction,
-                    prd_weight=prd_weight,
-                    probe=loss_probe,
-                )
-                if step_loss is not None:
-                    running_loss = running_loss + step_loss
-                    n_batches += 1
-                continue
-
-            has_shadow = len(model.shadow_adapters) > 0
-            if has_shadow:
-                # Candidate on probation: both views of the same batch. Prototypes are
-                # accumulated from the deployed (shadow-free) shared embedding.
-                h, h_shared, h_with = model.embed_pair(x)
-            else:
-                h, h_shared = model.embed_both(x)
-                h_with = None
-            memory.update(h_shared, y, check_bounds=False)
-
-            if model.classifier.num_classes == 0:
-                continue  # cold start: without prototypes yet, just accumulate statistics
-
-            optmizer.zero_grad()
-
-            logits = model.classifier(h)
-            ce = _cls_loss(model, h, y, logits, ce_index, cls_loss, cls_margin, cls_tau)
-
-            l_proto = prototype_alignment_loss(
-                h, y, model.classifier.prototypes, known_consolidated
-            )
-            if loss_probe is not None:
-                loss_probe.record("cls", ce, h)
-                loss_probe.record("proto", l_proto, h, lambda_proto)
-            if has_shadow:
-                # Both views train (nothing is frozen). Dropout-like pairing keeps the
-                # model good without the candidate, so the later with/without
-                # comparison is not biased by co-adaptation. The MoFe hinge only
-                # pushes the 'with' side (the 'without' loss is detached).
-                ce_with = _cls_loss(
-                    model,
-                    h_with,
-                    y,
-                    model.classifier(h_with),
-                    ce_index,
-                    cls_loss,
-                    cls_margin,
-                    cls_tau,
-                )
-                loss = 0.5 * (ce + ce_with)
-                if lambda_mofe > 0.0:
-                    loss = loss + lambda_mofe * F.relu(
-                        ce_with - ce.detach() + mofe_margin
-                    )
-                l_proto_with = prototype_alignment_loss(
-                    h_with, y, model.classifier.prototypes, known_consolidated
-                )
-                if l_proto is not None and l_proto_with is not None:
-                    loss = loss + lambda_proto * 0.5 * (l_proto + l_proto_with)
-                elif l_proto is not None:
-                    loss = loss + lambda_proto * l_proto
-            else:
-                loss = ce
-                if l_proto is not None:
-                    loss += lambda_proto * l_proto
-
-            if use_kd:
-                h_global = embed_global(x)
-                l_kd = _kd_term(
-                    model,
-                    h,
-                    h_global,
-                    known_sorted,
-                    kd_mode,
-                    kd_temperature,
-                    kd_scale_mode,
-                    kd_logit_scale,
-                    prd_reduction=prd_reduction,
-                    prd_weight=prd_weight,
-                    probe=loss_probe,
-                    probe_weight=lambda_kd,
-                    **_prd_kwargs(prd_state, h_shared),
-                )
-                if l_kd is not None:
-                    loss += lambda_kd * l_kd
-
-            if proximal_mu > 0.0:
-                prox = sum((p - r).pow(2).sum() for p, r in zip(prox_params, prox_ref))
-                loss += 0.5 * proximal_mu * prox
-
-            loss.backward()
-            optmizer.step()
-
-            running_loss = running_loss + loss.detach()
-            n_batches += 1
-
-    if (
-        prd_state is not None
-        and prd_state.learnable
-        and prd_state.class_ids
-        and prd_out is not None
-    ):
-        ids, protos, drift = export_old_prototypes(prd_state)
-        prd_out.update(
-            class_ids=ids,
-            prototypes=protos,
-            num_samples=len(trainloader.dataset),
-            drift=drift,
-        )
-
-    return float(running_loss) / max(n_batches, 1)
-
-
-def embed_with_extra_incorporated(
-    model: FCLModel, x: torch.Tensor, extra_adapter: Optional[Adapter] = None
-):
-    feats = model.feature_extractor(x)
-    x_global = model.adapter_global(feats)
-    incorporated = model.incorporated_delta(x_global)
-    if extra_adapter is not None:
-        incorporated += extra_adapter.forward_delta(x_global)
-    delta_local = model.adapter_local.forward_delta(x_global)
-    x_local = model.alpha_gate(x_global, delta_local)
-    x_final = x_local + incorporated
-    x_shared = x_global + incorporated
-    return x_final, x_shared
-
-
-def evaluate_with_candidate(
-    model: FCLModel,
-    candidate: Optional[Adapter],
-    loader: DataLoader,
-    device: torch.device,
-):
-    model.to(device)
-    model.eval()
-    correct, total, loss_sum, n_batches = 0, 0, 0.0, 0
-
-    with torch.no_grad():
-        for x, y in loader:
-            x, y = x.to(device), y.to(device)
-            if model.classifier.num_classes == 0:
-                continue
-            h, _ = embed_with_extra_incorporated(model, x, candidate)
-            logits = model.classifier(h)
-            loss_sum += F.cross_entropy(logits, y).detach()
-            correct += (logits.argmax(dim=1) == y).sum()
-            total += y.size(0)
-            n_batches += 1
-
-    if total == 0:
-        return 0.0, 0.0
-    return float(loss_sum) / max(n_batches, 1), float(correct) / total
-
-
-def short_local_adaptation(
-    model: FCLModel,
-    candidate: Adapter,
-    adapt_loader: DataLoader,
-    lr: float,
-    device: torch.device,
-    max_steps: int,
-    ce_class_ids: Optional[Sequence[int]] = None,
-):
-    """Adapt adapter_local, alpha_gate and the candidate (a private copy of it, which
-    is discarded after the vote) for exactly `max_steps` optimizer steps (mini-batches).
-    The loader is cycled when it has fewer than `max_steps` batches."""
-    model.to(device)
-    model.train()
-    candidate.to(device)
-    candidate.train()
-
-    trainable_params = (
-        list(model.adapter_local.parameters())
-        + list(model.alpha_gate.parameters())
-        + list(candidate.parameters())
-    )
-    frozen_modules = [
-        model.feature_extractor,
-        model.adapter_global,
-        model.incorporated_adapters,
-        model.classifier,
+    local_labels = _local_label_set(trainloader, local_class_ids)
+    has_local = model.der_branch.num_modules > 0
+    refresh_ids = der_refresh_ids(model, local_labels) if has_local else []
+    own_ids = sorted(refresh_ids)
+    old_ids = [
+        c
+        for c in known_sorted
+        if c not in local_labels
+        and c < model.classifier.num_classes
+        and float(model.classifier.prototypes[c].norm()) > 0
     ]
-    saved_requires_grad = []
-    for module in frozen_modules:
-        for p in module.parameters():
-            saved_requires_grad.append((p, p.requires_grad))
-            p.requires_grad_(False)
-    for p in candidate.parameters():
-        p.requires_grad_(True)
+    aux_head = None
+    if has_local and float(cfg.get("lambda_aux", 0.0)) > 0.0 and len(own_ids) > 1:
+        aux_head = torch.nn.Linear(model.der_branch.block_dims[-1], len(own_ids)).to(
+            device
+        )
+        optimizer.add_param_group({"params": list(aux_head.parameters()), "lr": lr})
+    batches = _device_batches(trainloader, device, max_classes=memory.num_classes)
 
-    optimizer = torch.optim.Adam(trainable_params, lr=lr)
-    ce_index = _build_ce_index(ce_class_ids, model.classifier.num_classes, device)
-    steps_done = 0
-    try:
-        if model.classifier.num_classes != 0 and len(adapt_loader) > 0:
-            while steps_done < max_steps:
-                for x, y in adapt_loader:
-                    if steps_done >= max_steps:
-                        break
-                    x, y = x.to(device), y.to(device)
-                    optimizer.zero_grad()
-                    h, _ = embed_with_extra_incorporated(model, x, candidate)
-                    logits = model.classifier(h)
-                    loss = _class_ce(logits, y, ce_index)
-                    loss.backward()
-                    optimizer.step()
-                    steps_done += 1
-    finally:
-        for p, requires_grad in saved_requires_grad:
-            p.requires_grad_(requires_grad)
-        candidate.eval()
-
-    return steps_done
-
-
-def vote_on_candidate(
-    model: FCLModel,
-    candidate: Adapter,
-    train_loader: DataLoader,
-    val_loader: DataLoader,
-    device: torch.device,
-    lr: float,
-    adapt_steps: int,
-    vote_margin: float,
-    ce_class_ids: Optional[Sequence[int]] = None,
-) -> tuple[float, float, float]:
-    _, acc_before = evaluate_with_candidate(model, None, val_loader, device)
-    short_local_adaptation(
-        model,
-        candidate,
-        train_loader,
-        lr=lr,
-        device=device,
-        max_steps=adapt_steps,
-        ce_class_ids=ce_class_ids,
-    )
-    _, acc_after = evaluate_with_candidate(model, candidate, val_loader, device)
-
-    vote = 1.0 if (acc_after - acc_before) > vote_margin else 0.0
-    return vote, acc_before, acc_after
-
-
-@torch.no_grad()
-def per_sample_ce_by_config(
-    model: FCLModel,
-    loader: DataLoader,
-    device: torch.device,
-    candidate: Optional[Adapter],
-    configs: dict,
-) -> dict:
-    """Per-sample cross-entropy of the shared embedding (x_global + incorporated
-    deltas, no local branch) under several incorporated-adapter configurations,
-    all computed on the very same batches (so differences are paired).
-
-    configs: name -> (set of incorporated slots to drop, add_candidate)
-    Returns name -> 1-D CPU tensor with one CE value per validation sample.
-    """
-    model.to(device)
-    model.eval()
-    if candidate is not None:
-        candidate.to(device)
-        candidate.eval()
-    out = {name: [] for name in configs}
-    if model.classifier.num_classes == 0:
-        return {name: torch.empty(0) for name in configs}
-    for x, y in loader:
-        x, y = x.to(device), y.to(device)
-        x_global = model.adapter_global(model.feature_extractor(x))
-        deltas = [a.forward_delta(x_global) for a in model.incorporated_adapters]
-        cand = candidate.forward_delta(x_global) if candidate is not None else None
-        for name, (drop, add_candidate) in configs.items():
-            h = x_global
-            for i, d in enumerate(deltas):
-                if i not in drop:
-                    h = h + d
-            if add_candidate and cand is not None:
-                h = h + cand
-            logits = model.classifier(h)
-            out[name].append(F.cross_entropy(logits, y, reduction="none").cpu())
-    return {name: (torch.cat(v) if v else torch.empty(0)) for name, v in out.items()}
-
-
-def build_mofe_payload(
-    model: FCLModel,
-    loader: DataLoader,
-    device: torch.device,
-    partition_id: int,
-    kind: str,
-    candidate: Optional[Adapter] = None,
-) -> dict:
-    """Sufficient statistics for the server-side MoFe decisions with no raw data.
-    kind="vote": configurations 'plus' (current + candidate) and 'rep_j'
-                 (adapter j replaced by the candidate), against 'minus' (current).
-    kind="loo" : configurations 'drop_j' (adapter j removed), against 'minus'.
-    For every configuration the payload carries the sum and sum of squares of the
-    paired per-sample gain  d = CE(minus) - CE(config)  (positive = config better).
-    """
-    k = len(model.incorporated_adapters)
-    configs: dict = {"minus": (frozenset(), False)}
-    if kind == "vote":
-        configs["plus"] = (frozenset(), True)
-        for j in range(k):
-            configs[f"rep_{j}"] = (frozenset({j}), True)
-    elif kind == "loo":
-        for j in range(k):
-            configs[f"drop_{j}"] = (frozenset({j}), False)
-    else:
-        raise ValueError(f"Unknown MoFe payload kind '{kind}'.")
-
-    ce = per_sample_ce_by_config(model, loader, device, candidate, configs)
-    base = ce["minus"]
-    stats = {}
-    for name, values in ce.items():
-        d = base - values
-        stats[name] = {
-            "d_sum": float(d.sum()),
-            "d_sq": float((d * d).sum()),
-            "ce_mean": float(values.mean()) if values.numel() else 0.0,
-        }
-    return {
-        "kind": kind,
-        "partition_id": int(partition_id),
-        "k": k,
-        "n": int(base.numel()),
-        "stats": stats,
-    }
+    running_loss, n_batches = (
+        0.0,
+        0,
+    )  # running_loss becomes a device tensor (no per-step sync)
+    for _ in range(epochs):
+        if has_local:
+            refresh_local_prototypes(model, batches, refresh_ids)
+        model.train()
+        for x, y in batches:
+            step_loss = _der_train_step(
+                model,
+                x,
+                y,
+                memory,
+                optimizer,
+                ce_index=ce_index,
+                known_consolidated=known_consolidated,
+                known_sorted=known_sorted,
+                lambda_proto=lambda_proto,
+                lambda_kd=lambda_kd,
+                embed_global=embed_global,
+                kd_mode=kd_mode,
+                kd_temperature=kd_temperature,
+                kd_scale_mode=kd_scale_mode,
+                kd_logit_scale=kd_logit_scale,
+                prd_reduction=prd_reduction,
+                prd_weight=prd_weight,
+                proximal_mu=proximal_mu,
+                prox_params=prox_params,
+                prox_ref=prox_ref,
+                own_ids=own_ids,
+                old_ids=old_ids,
+                aux_head=aux_head,
+                lambda_aux=float(cfg.get("lambda_aux", 0.0)),
+                lambda_margin=float(cfg.get("lambda_margin", 0.0)),
+                margin=float(cfg.get("margin", 4.0)),
+                lambda_shared_ce=float(cfg.get("lambda_shared_ce", 1.0)),
+            )
+            if step_loss is not None:
+                running_loss = running_loss + step_loss
+                n_batches += 1
+    if has_local:
+        refresh_local_prototypes(model, batches, refresh_ids)
+    return float(running_loss) / max(n_batches, 1)
 
 
 def test_fn(
@@ -1440,49 +790,27 @@ def test_fn(
     branch: str = "local",
 ):
     """Accuracy/loss on a client loader.
-    branch="local": personalized embedding (adapter_local + alpha gate).
-    branch="global": shared embedding (global adapter + incorporated adapters),
-    i.e. what the server-side model sees; the difference between the two is the
-    per-client personalization gain.
-    """
+    branch="local": everything the client has (shared embedding, incorporated blocks and its
+    own extractors). branch="global": what every client shares (shared embedding and
+    incorporated blocks); the difference between the two is the personalisation gain."""
     if branch not in ("local", "global"):
         raise ValueError(f"Invalid branch '{branch}'. Must be 'local' or 'global'.")
     model.to(device)
     model.eval()
     correct, total, loss_sum, n_batches = 0, 0, 0.0, 0
-
     with torch.no_grad():
         for x, y in valloader:
             x, y = x.to(device), y.to(device)
-            h = model.embed(x) if branch == "local" else model.embed_both(x)[1]
-
             if model.classifier.num_classes == 0:
                 continue
-
-            logits = model.classifier(h)
+            logits = model.predict_logits(x, branch)
             loss_sum += F.cross_entropy(logits, y).detach()
             correct += (logits.argmax(dim=1) == y).sum()
             total += y.size(0)
             n_batches += 1
-
     if total == 0:
         return 0.0, 0.0
     return float(loss_sum) / max(n_batches, 1), float(correct) / total
-
-
-def compute_local_contribution_ratio(
-    model: FCLModel, loader: DataLoader, device: torch.device
-) -> Optional[float]:
-    model.eval()
-    total_ratio, total_n = 0.0, 0
-    with torch.no_grad():
-        for x, y in _device_batches(loader, device):
-            ratios = model.local_contribution_ratio(x)
-            total_ratio += ratios.sum()
-            total_n += ratios.numel()
-    if total_n == 0:
-        return None
-    return float(total_ratio) / total_n
 
 
 def compute_interference(
@@ -1512,7 +840,7 @@ def compute_interference(
         sums: dict = {}
         counts: dict = {}
         for x, y in _device_batches(loader, device):
-            _, h_shared = model.embed_both(x)
+            h_shared = model.embed(x)
             h_shared = F.normalize(h_shared, dim=1)
             for c in y.unique().tolist():
                 m = y == c
@@ -1539,60 +867,3 @@ def compute_interference(
         p_old = F.normalize(protos[old], dim=1)
         values = [float((p_old @ p).max()) for p in local.values()]
         return sum(values) / len(values)
-
-
-def compute_expansion_signal(
-    model: FCLModel,
-    loader: DataLoader,
-    known_consolidated: set,
-    scale: Union[float, torch.Tensor],
-    device: torch.device,
-) -> Optional[dict]:
-    model.eval()
-
-    with torch.no_grad():
-        h_all, y_all = [], []
-        for x, y in _device_batches(loader, device):
-            h_all.append(model.embed(x))
-            y_all.append(y)
-        if not h_all:
-            return None
-
-        # split once instead of per batch
-        H, Y = torch.cat(h_all), torch.cat(y_all)
-        cons_mask = split_by_know(Y, known_consolidated)
-        h_cons, y_cons = H[cons_mask], Y[cons_mask]
-        h_new, y_new = H[~cons_mask], Y[~cons_mask]
-        if h_cons.shape[0] == 0:
-            h_cons = y_cons = None
-        if h_new.shape[0] == 0:
-            h_new = y_new = None
-        if h_cons is None and h_new is None:
-            return None
-        proto_cons = (
-            model.classifier.prototypes[y_cons]
-            if y_cons is not None and len(y_cons) > 0
-            else None
-        )
-
-        proto_new = (
-            local_class_prototypes(h_new, y_new)
-            if h_new is not None and len(h_new) > 0 and y_new is not None
-            else None
-        )
-
-        logits, labels_for_ce = None, None
-        if h_cons is not None and len(h_cons) > 0 and model.classifier.num_classes > 1:
-            logits = model.classifier(h_cons)
-            labels_for_ce = y_cons
-
-        return {
-            "h_cons": h_cons,
-            "proto_cons": proto_cons,
-            "h_new": h_new,
-            "proto_new": proto_new,
-            "logits": logits,
-            "labels": labels_for_ce,
-            "scale": scale,
-            "num_seen_classes": max(model.classifier.num_classes, 1),
-        }

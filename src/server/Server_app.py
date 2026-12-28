@@ -11,9 +11,9 @@ from src.server.ServerEvaluation import (
     PredictionFlowMonitor,
     evaluate_global_model,
 )
-from src.utils.ablation import as_bool, resolve_ablation_flags
+from src.utils.ablation import resolve_ablation_flags
 from src.utils.data.utd_mahd_dataset import (
-    build_class_schedule,
+    schedule_from_config,
     classes_in_current_step,
     classes_seen_until_round,
     current_step_index,
@@ -72,9 +72,6 @@ def main(grid: Grid, context: Context) -> None:
     input_dim = int(context.run_config["input-dim"])
     hidden_dim = int(context.run_config["hidden-dim"])
     d_hat_global = int(context.run_config["d-hat-global"])
-    d_hat_local = int(context.run_config["d-hat-local"])
-    a_max = int(context.run_config.get("a-max", 3))
-    incorp_flag = str(context.run_config.get("incorp_status", "false")).lower()
     seed = int(context.run_config.get("seed", 0))
     flags = resolve_ablation_flags(context.run_config)
     print(f"[ablation] {flags.describe()}")
@@ -113,9 +110,6 @@ def main(grid: Grid, context: Context) -> None:
         input_dim=input_dim,
         hidden_dim=hidden_dim,
         d_hat_global=d_hat_global,
-        d_hat_local=d_hat_local,
-        a_max=a_max,
-        use_local_adapter=flags.use_local_adapter,
     )
     base_report = global_model.parameter_report()
     print(
@@ -151,12 +145,11 @@ def main(grid: Grid, context: Context) -> None:
         embedding_dim=hidden_dim,
         tau=float(context.run_config.get("tau", 15.0)),
         old_tau=(
-            float(context.run_config["prd-proto-tau"])
-            if context.run_config.get("prd-proto-tau") is not None
+            float(context.run_config["drift-tau"])
+            if context.run_config.get("drift-tau") is not None
             else None
         ),
         fraction_evaluate=fraction_evaluate,
-        a_max=a_max,
         candidacy_quorum=float(context.run_config.get("candidacy-quorum", 0.5)),
         incorporation_monitor_rounds=int(
             context.run_config.get("incorporation-monitor-rounds", 3)
@@ -168,20 +161,8 @@ def main(grid: Grid, context: Context) -> None:
             context.run_config.get("incorporation-baseline-window", 3)
         ),
         enable_incorporation=flags.enable_incorporation,
-        incorporation_options=dict(
-            vote_mode=str(context.run_config.get("vote-mode", "legacy"))
-            .strip()
-            .lower(),
-            vote_loss_margin=float(context.run_config.get("vote-loss-margin", 0.01)),
-            vote_z=float(context.run_config.get("vote-z", 1.0)),
-            prune_enabled=as_bool(
-                context.run_config.get("prune-enabled", True), "prune-enabled"
-            ),
-            prune_margin=float(context.run_config.get("prune-margin", 0.01)),
-            prune_patience=int(context.run_config.get("prune-patience", 5)),
-            loo_ema=float(context.run_config.get("loo-ema", 0.7)),
-            shadow_rounds=int(context.run_config.get("shadow-rounds", 0)),
-            shadow_window=int(context.run_config.get("shadow-window", 3)),
+        der_incorporation_options=dict(
+            max_blocks=int(context.run_config.get("der-max-global-blocks", 3))
         ),
     )
     if flags.fl_algorithm == "fedprox":
@@ -216,7 +197,9 @@ def main(grid: Grid, context: Context) -> None:
         rounds_per_step_for_eval = 1
         if classes_per_step is not None:
             num_classes_total = int(context.run_config["num-classes-total"])
-            schedule = build_class_schedule(num_classes_total, classes_per_step)
+            schedule = schedule_from_config(
+                context.run_config, num_classes_total, classes_per_step
+            )
             rounds_per_step_for_eval = int(context.run_config.get("rounds-per-step", 1))
 
         def evaluate_fn(current_round: int, eval_arrays: ArrayRecord):
@@ -228,38 +211,25 @@ def main(grid: Grid, context: Context) -> None:
                 input_dim=input_dim,
                 hidden_dim=hidden_dim,
                 d_hat_global=d_hat_global,
-                d_hat_local=d_hat_local,
-                a_max=a_max,
-                use_local_adapter=flags.use_local_adapter,
             )
 
             eval_sd = eval_arrays.to_torch_state_dict()
-            # A candidate on probation is not part of the deployed model.
+            der_topology = strategy.der_incorporation.topology
             eval_sd = {
-                k: v for k, v in eval_sd.items() if not k.startswith("shadow_adapter.")
+                k: v
+                for k, v in eval_sd.items()
+                if not k.startswith("global_der.")
+                or int(k.split(".")[1]) < len(der_topology)
             }
-            n_topologies = len(strategy.incorporation.topologies)
-
-            stale_prefixes = tuple(
-                f"incorporated_adapter.{i}."
-                for i in range(
-                    n_topologies, n_topologies + strategy.incorporation.a_max
-                )
-            )
-            dropped = [k for k in eval_sd.keys() if k.startswith(stale_prefixes)]
-            if dropped:
-                print(
-                    f"[server_eval] round {current_round}: dropping {len(dropped)} "
-                    "stale incorporated-adapter weight(s) not covered by the current "
-                    "topology list (expected right after a same-round reversion)."
-                )
-                for k in dropped:
-                    del eval_sd[k]
-
-            eval_model.load_incorporated_topology(strategy.incorporation.topologies)
+            eval_model.load_global_der_topology(der_topology)
             eval_model.set_global_arrays(eval_sd)
             eval_report = eval_model.parameter_report()
             eval_model.classifier.update_from_global(mu_all, ids_all)
+            for g_, (
+                mu_g,
+                ids_g,
+            ) in strategy.der_incorporation.block_prototypes().items():
+                eval_model.classifier.set_global_block_prototypes(g_, mu_g, ids_g)
             eval_model.to(device)
 
             allowed_classes = None
@@ -280,10 +250,10 @@ def main(grid: Grid, context: Context) -> None:
 
             metrics = {"server_eval_loss": loss, "server_eval_acc": acc}
             # Global (shared) model size, base vs. current: grows only through
-            # incorporated adapters (local expansions never leave the client).
+            # incorporated DER blocks (local extractors never leave the client).
             metrics["params_shared"] = eval_report["shared"]
             metrics["params_shared_base"] = base_report["shared"]
-            metrics["params_incorporated"] = eval_report["incorporated_adapters"]
+            metrics["params_incorporated"] = eval_report["global_der"]
             server_eval_history.append(
                 {
                     "round": int(current_round),
@@ -327,7 +297,7 @@ def main(grid: Grid, context: Context) -> None:
                         )
                     )
 
-            metrics.update(strategy.incorporation.metrics_snapshot())
+            metrics.update(strategy.der_incorporation.metrics_snapshot())
             last_eval_metrics.clear()
             last_eval_metrics.update(metrics)
             last_eval_metrics["round"] = current_round
@@ -339,9 +309,7 @@ def main(grid: Grid, context: Context) -> None:
     result = strategy.start(
         grid=grid,
         initial_arrays=arrays,
-        train_config=ConfigRecord(
-            {"lr": lr, "batch-size": batch_size, "incorp_status": incorp_flag}
-        ),
+        train_config=ConfigRecord({"lr": lr, "batch-size": batch_size}),
         num_rounds=num_rounds,
         evaluate_fn=evaluate_fn,
     )

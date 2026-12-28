@@ -7,7 +7,6 @@ import torch
 import torch.nn.functional as F
 from src.model.Models import FCLModel
 from torch.utils.data import DataLoader
-from src.model.blocks.Adapter import Adapter
 
 
 class ContinualMetricsTracker:
@@ -263,19 +262,6 @@ class PredictionFlowMonitor:
 
 
 @torch.no_grad()
-def _global_embed(model: FCLModel, x: torch.Tensor) -> torch.Tensor:
-    feats = model.feature_extractor(x)
-    h = model.adapter_global(feats)
-    if len(model.incorporated_adapters) > 0:
-        h += sum(
-            a.forward_delta(h)
-            for a in model.incorporated_adapters
-            if isinstance(a, Adapter)
-        )
-    return h
-
-
-@torch.no_grad()
 def evaluate_global_model(
     model: FCLModel,
     test_loader: DataLoader,
@@ -319,12 +305,15 @@ def evaluate_global_model(
 
     for i in range(0, X.shape[0], chunk_size):
         x, y = X[i : i + chunk_size], Y[i : i + chunk_size]
-        h = _global_embed(model, x)
+        h = model.embed(x)
         valid = (y < num_classes).to(
             h.dtype
         )  # classes the classifier does not know yet are skipped
         y_safe = y.clamp(max=num_classes - 1)
-        logits = model.classifier(h)
+        if model.global_der_dims:
+            logits = model.classifier(h, None, model.global_blocks(x))
+        else:
+            logits = model.classifier(h)
         ce = F.cross_entropy(logits, y_safe, reduction="none")
         pred = logits.argmax(dim=1)
         hit = (pred == y_safe).to(h.dtype) * valid

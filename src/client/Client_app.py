@@ -1,9 +1,25 @@
+"""Flower ClientApp of the federated Class-IL framework.
+
+Round flow (train):
+    1. rebuild the model: global arrays + incorporated blocks from the server, and the client's
+       private state (own extractors, classifier with its local prototypes) from context.state;
+    2. grow the local branch by one extractor when a new class step brings classes the local
+       branch does not own yet (StepExpansionPolicy);
+    3. local training (ClientTask.train_fn) with the shared-embedding KD teacher;
+    4. reply: shared arrays, prototype statistics of the shared embedding, statistics of the
+       incorporated blocks and, when due, a candidate for incorporation.
+evaluate: accuracy with the client's full model and with the shared part only; in a vote round,
+the client votes on the candidate block (vote_on_der_block).
+"""
+
 import copy
-import hashlib
-import pickle
 import io
+import pickle
 import random
 from typing import Optional
+
+import numpy as np
+import torch
 from flwr.app import (
     ArrayRecord,
     ConfigRecord,
@@ -13,50 +29,203 @@ from flwr.app import (
     RecordDict,
 )
 from flwr.clientapp import ClientApp
-import numpy as np
-import torch
-from src.client.CandidacyCriterion import CandidacyCriterion
-from src.client.ExpansionCriterion import ExpansionCriterion
+
+from src.client.StepExpansionPolicy import StepExpansionPolicy
 from src.model.Models import FCLModel
-from src.model.blocks.Adapter import Adapter, adapter_topology, promote_to_incorporated
-from src.model.layers.WDStats import WDStats
 from src.model.layers.PrototypeMemory import PrototypeMemory
 from src.utils.ablation import AblationFlags, as_bool, resolve_ablation_flags
 from .ClientTask import (
+    _device_batches,
+    collect_global_block_stats,
     collect_prototype_stats,
-    compute_local_contribution_ratio,
-    LossTermProbe,
-    compute_old_prototype_drift,
-    prototype_geometry_metrics,
-    train_fn,
-    test_fn,
-    compute_expansion_signal,
     compute_interference,
-    vote_on_candidate,
-    build_mofe_payload,
+    compute_old_prototype_drift,
+    der_block_quality,
+    test_fn,
+    train_fn,
+    vote_on_der_block,
 )
 from ..utils.data.utd_mahd_dataset import (
-    build_class_schedule,
     classes_seen_until_round,
+    current_step_index,
     load_data,
     parse_int_list_config,
     resolve_classes_per_step,
     resolve_dirichlet_mode,
+    schedule_from_config,
 )
 
 app = ClientApp()
 
 
 _LOCAL_STATE_KEY = "local_modules"
-_CANDIDACY_STATE_KEY = "candidacy_state"
-_LAST_EXPANSION_ROUND_KEY = "expansion_last_round"
-_PROMOTED_CHECKPOINT_KEY = "promoted_local_checkpoint"
-_VOTE_ADAPT_CHECKPOINT_KEY = "vote_adapt_checkpoint"
 _KD_TEACHER_SNAPSHOT_KEY = "kd_teacher_snapshot"
 _KD_TEACHER_MARKER_KEY = "kd_teacher_marker"  # class-count or block index
-_KD_TEACHER_INCORP_SIG_KEY = (
-    "kd_teacher_incorp_sig"  # topology of the teacher's incorporated adapters
-)
+
+
+def _build_model(context: Context) -> FCLModel:
+    model = FCLModel(
+        input_dim=int(context.run_config["input-dim"]),
+        hidden_dim=int(context.run_config["hidden-dim"]),
+        d_hat_global=int(context.run_config["d-hat-global"]),
+        der_block_dim=int(context.run_config.get("der-block-dim", 32)),
+        der_max_modules=int(context.run_config.get("der-max-modules", 4)),
+    )
+    model.classifier.score_mode = str(context.run_config.get("der-score", "z"))
+    model.classifier.typ_temp = float(context.run_config.get("der-score-temp", 3.0))
+    shared_weight = (
+        str(context.run_config.get("der-shared-weight", "auto")).strip().lower()
+    )
+    if shared_weight == "auto":
+        # Class-IL: the old classes' prototypes in the shared block go stale (it keeps being
+        # trained on the new classes only), so it stays out of the score; otherwise every class
+        # is refreshed all the time and the block counts like any other.
+        scenario = str(context.run_config.get("training-scenario", "federated")).lower()
+        shared_weight = "0.0" if scenario == "class-incremental" else "1.0"
+    model.classifier.shared_weight = float(shared_weight)
+    return model
+
+
+def _param_metrics(model: FCLModel, base_total: int) -> dict:
+    """Parameter counters reported to the server every round.
+
+    params_base               : architecture with NO local extractor (fresh model)
+    params_total              : what this client runs (base + own extractors + global blocks)
+    params_expansion_overhead : params_total - params_base
+    params_der_local          : the client's own extractors (never leave the client)
+    params_global_der         : incorporated blocks (shared by every client)
+    """
+    report = model.parameter_report()
+    return {
+        "params_total": report["total"],
+        "params_base": base_total,
+        "params_expansion_overhead": report["total"] - base_total,
+        "params_shared": report["shared"],
+        "params_der_local": report["der_branch"],
+        "params_global_der": report["global_der"],
+    }
+
+
+def _der_metrics(model: FCLModel, expanded: bool) -> dict:
+    """Fixed key set (Flower skips aggregation when clients report different keys)."""
+    return {
+        "der_modules": float(model.der_branch.num_modules),
+        "der_expanded": float(expanded),
+        "der_params": float(model.der_branch.num_parameters()),
+    }
+
+
+def _load_local_state(context: Context, model: FCLModel, device: torch.device) -> set:
+    """Restore the client's private state; returns the classes it knows prototypes of."""
+    if _LOCAL_STATE_KEY not in context.state:
+        return set()
+    blob = context.state[_LOCAL_STATE_KEY]["blob"]
+    if not isinstance(blob, bytes):
+        raise ValueError(f"Expected bytes for local state blob, got {type(blob)}")
+    bundle = torch.load(io.BytesIO(blob), map_location=device, weights_only=False)
+    model.classifier = bundle["classifier"].to(device)
+    if "der_branch" in bundle:
+        model.der_branch.load_state(bundle["der_branch"], device=device)
+    model.der_newest_step = bundle.get("der_newest_step")
+    model.der_rounds_trained = int(bundle.get("der_rounds_trained", 0))
+    model.der_proposed = int(bundle.get("der_proposed", 0))
+    model.sync_global_classifier_blocks()
+    return bundle["known_consolidated"]
+
+
+def _save_local_state(
+    context: Context, model: FCLModel, known_consolidated: set
+) -> None:
+    bundle = {
+        "classifier": model.classifier,
+        "known_consolidated": known_consolidated,
+        "der_branch": model.der_branch.export_state(),
+        "der_newest_step": getattr(model, "der_newest_step", None),
+        "der_rounds_trained": int(getattr(model, "der_rounds_trained", 0)),
+        "der_proposed": int(getattr(model, "der_proposed", 0)),
+    }
+    buffer = io.BytesIO()
+    torch.save(bundle, buffer)
+    context.state[_LOCAL_STATE_KEY] = ConfigRecord({"blob": buffer.getvalue()})
+
+
+# ---------------------------------------------------------------------------------------
+# KD teacher: snapshot of the shared embedding at the start of a class step (or block)
+# ---------------------------------------------------------------------------------------
+
+
+def _snapshot_global_branch(context: Context, model: FCLModel) -> None:
+    buffer = io.BytesIO()
+    torch.save(
+        {
+            "feature_extractor": model.feature_extractor,
+            "adapter_global": model.adapter_global,
+        },
+        buffer,
+    )
+    context.state[_KD_TEACHER_SNAPSHOT_KEY] = ConfigRecord({"blob": buffer.getvalue()})
+
+
+def _load_kd_teacher_embed_fn(context: Context, device: torch.device):
+    if _KD_TEACHER_SNAPSHOT_KEY not in context.state:
+        return None
+    blob = context.state[_KD_TEACHER_SNAPSHOT_KEY]["blob"]
+    bundle = torch.load(io.BytesIO(blob), map_location=device, weights_only=False)
+    frozen_fe = bundle["feature_extractor"].to(device)
+    frozen_ag = bundle["adapter_global"].to(device)
+    for module in (frozen_fe, frozen_ag):
+        module.eval()
+        for p in module.parameters():
+            p.requires_grad_(False)
+
+    def _embed_global(x: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            return frozen_ag(frozen_fe(x))
+
+    return _embed_global
+
+
+def _resolve_kd_teacher(
+    context: Context,
+    model: FCLModel,
+    current_round: int,
+    lambda_kd: float,
+    device: torch.device,
+):
+    """(lambda_kd, teacher). KD stays off until there is something old to distill against.
+    Class-incremental: the teacher is refreshed when the number of classes seen grows.
+    Otherwise it is refreshed every `kd-refresh-rounds` rounds."""
+    num_classes = _current_num_classes_seen(context, current_round)
+
+    if num_classes is None:
+        refresh_every = int(context.run_config.get("kd-refresh-rounds", 10))
+        block_idx = (current_round - 1) // refresh_every
+        last_block = (
+            int(context.state[_KD_TEACHER_MARKER_KEY]["n"])
+            if _KD_TEACHER_MARKER_KEY in context.state
+            else None
+        )
+        if last_block is None:
+            context.state[_KD_TEACHER_MARKER_KEY] = ConfigRecord({"n": block_idx})
+            return 0.0, None
+        if block_idx > last_block:
+            _snapshot_global_branch(context, model)
+            context.state[_KD_TEACHER_MARKER_KEY] = ConfigRecord({"n": block_idx})
+        return lambda_kd, _load_kd_teacher_embed_fn(context, device)
+
+    last_num_classes = (
+        int(context.state[_KD_TEACHER_MARKER_KEY]["n"])
+        if _KD_TEACHER_MARKER_KEY in context.state
+        else None
+    )
+    if last_num_classes is None:
+        # First step: no old-class knowledge exists yet, so KD stays off.
+        context.state[_KD_TEACHER_MARKER_KEY] = ConfigRecord({"n": num_classes})
+        return 0.0, None
+    if num_classes > last_num_classes:
+        _snapshot_global_branch(context, model)
+        context.state[_KD_TEACHER_MARKER_KEY] = ConfigRecord({"n": num_classes})
+    return lambda_kd, _load_kd_teacher_embed_fn(context, device)
 
 
 def _seed_everything(base_seed: int, partition_id: int, current_round: int) -> None:
@@ -68,70 +237,6 @@ def _seed_everything(base_seed: int, partition_id: int, current_round: int) -> N
     torch.manual_seed(local_seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(local_seed)
-
-
-def _build_model(context: Context) -> FCLModel:
-    input_dim = int(context.run_config["input-dim"])
-    flags = resolve_ablation_flags(context.run_config)
-    return FCLModel(
-        input_dim=input_dim,
-        hidden_dim=int(context.run_config["hidden-dim"]),
-        d_hat_global=int(context.run_config["d-hat-global"]),
-        d_hat_local=int(context.run_config["d-hat-local"]),
-        a_max=int(context.run_config.get("a-max", 3)),
-        use_local_adapter=flags.use_local_adapter,
-        near_identity_eps_local=float(
-            context.run_config.get("near-identity-eps-local", 1e-3)
-        ),
-        alpha_init=float(context.run_config.get("alpha-init", 0.0)),
-    )
-
-
-def _expansion_term_metrics(**values: Optional[float]) -> dict:
-    """Per-round expansion diagnostics with a fixed key set (Flower aggregates the metrics
-    of all clients, so every client must emit the same keys). A missing value is emitted as
-    0.0 with <key>_valid = 0.0; the weighted mean over the clients that have it is then
-    mean(<key>) / mean(<key>_valid), because both use the same weights."""
-    names = (
-        "g_cosine_old",
-        "g_cosine_new",
-        "g_entropy",
-        "interference",
-        "expansion_signal",
-    )
-    out: dict = {}
-    for name in names:
-        value = values.get(name)
-        out[name] = 0.0 if value is None else float(value)
-        out[f"{name}_valid"] = 0.0 if value is None else 1.0
-    return out
-
-
-def _inherit(context: Context, key: str, fallback_key: str, default: float) -> float:
-    """Run-config value of `key`; a negative value (the pyproject default) or a missing
-    key means "same as `fallback_key`"."""
-    value = float(context.run_config.get(key, -1.0))
-    if value >= 0.0:
-        return value
-    return float(context.run_config.get(fallback_key, default))
-
-
-def _param_metrics(model: FCLModel, base_total: int) -> dict:
-    """Parameter counters reported to the server every round.
-
-    params_base               : architecture with NO expansion (fresh model from the config)
-    params_total              : current model (base + local expansions + incorporated adapters)
-    params_expansion_overhead : params_total - params_base
-    """
-    report = model.parameter_report()
-    return {
-        "params_total": report["total"],
-        "params_base": base_total,
-        "params_expansion_overhead": report["total"] - base_total,
-        "params_shared": report["shared"],
-        "params_adapter_local": report["adapter_local"],
-        "params_incorporated": report["incorporated_adapters"],
-    }
 
 
 def _resolve_proximal_mu(config: ConfigRecord, flags: AblationFlags) -> float:
@@ -147,139 +252,9 @@ def _resolve_proximal_mu(config: ConfigRecord, flags: AblationFlags) -> float:
     )
 
 
-def _apply_incorporated_topology(model: FCLModel, config: ConfigRecord) -> None:
-    if "incorporated_topologies" in config:
-        topologies = pickle.loads(config["incorporated_topologies"])
-        model.load_incorporated_topology(topologies)
-    if "shadow_topology" in config:
-        model.load_shadow_topology(pickle.loads(config["shadow_topology"]))
-
-
-def _reset_wd_stats(module: torch.nn.Module) -> None:
-    for m in module.modules():
-        stats = getattr(m, "stats", None)
-        if isinstance(stats, WDStats) and stats is not None:
-            stats.reset()
-
-
-def _load_local_state(context: Context, model: FCLModel, device: torch.device) -> set:
-    if _LOCAL_STATE_KEY not in context.state:
-        return set()
-
-    record = context.state[_LOCAL_STATE_KEY]
-    blob = record["blob"]
-    if not isinstance(blob, bytes):
-        raise ValueError(f"Expected bytes for local state blob, got {type(blob)}")
-    bundle = torch.load(io.BytesIO(blob), map_location=device, weights_only=False)
-    model.adapter_local = bundle["adapter_local"].to(device)
-    model.alpha_gate = bundle["alpha_gate"].to(device)
-    model.classifier = bundle["classifier"].to(device)
-    _reset_wd_stats(model.adapter_local)
-    return bundle["known_consolidated"]
-
-
-def _save_local_state(
-    context: Context, model: FCLModel, known_consolidated: set
-) -> None:
-    bundle = {
-        "adapter_local": model.adapter_local,
-        "alpha_gate": model.alpha_gate,
-        "classifier": model.classifier,
-        "known_consolidated": known_consolidated,
-    }
-    buffer = io.BytesIO()
-    torch.save(bundle, buffer)
-    context.state[_LOCAL_STATE_KEY] = ConfigRecord({"blob": buffer.getvalue()})
-
-
-def _load_candidacy_criterion(context: Context) -> CandidacyCriterion:
-    criterion = CandidacyCriterion(
-        theta_alpha=float(context.run_config.get("theta-alpha", 0.32)),
-        patience=int(context.run_config.get("candidacy-patience", 3)),
-        cooldown_rounds=int(context.run_config.get("candidacy-cooldown", 3)),
-        min_local_acc=(
-            float(context.run_config["candidacy-min-local-acc"])
-            if "candidacy-min-local-acc" in context.run_config
-            else None
-        ),
-    )
-    if _CANDIDACY_STATE_KEY in context.state:
-        state = context.state[_CANDIDACY_STATE_KEY]
-        criterion.load_state(int(state["rounds_above"]), int(state["cooldown"]))
-    return criterion
-
-
-def _save_candidacy_criterion(context: Context, criterion: CandidacyCriterion) -> None:
-    rounds_above, cooldown = criterion.state()
-    context.state[_CANDIDACY_STATE_KEY] = ConfigRecord(
-        {"rounds_above": rounds_above, "cooldown": cooldown}
-    )
-
-
-def _stash_local_checkpoint(context: Context, model: FCLModel, key: str) -> None:
-    buffer = io.BytesIO()
-    torch.save(
-        {"adapter_local": model.adapter_local, "alpha_gate": model.alpha_gate}, buffer
-    )
-    context.state[key] = ConfigRecord({"blob": buffer.getvalue()})
-
-
-def _restore_local_checkpoint(
-    context: Context, model: FCLModel, key: str, device: torch.device
-) -> bool:
-    if key not in context.state:
-        return False
-    blob = context.state[key]["blob"]
-    if not isinstance(blob, bytes):
-        raise ValueError(f"Expected bytes for local checkpoint blob, got {type(blob)}")
-    bundle = torch.load(io.BytesIO(blob), map_location=device, weights_only=False)
-    model.adapter_local = bundle["adapter_local"].to(device)
-    model.alpha_gate = bundle["alpha_gate"].to(device)
-    del context.state[key]
-    return True
-
-
-def _clear_checkpoint(context: Context, key: str) -> None:
-    if key in context.state:
-        del context.state[key]
-
-
-def _apply_incorporation_outcome(
-    context: Context,
-    model: FCLModel,
-    config: ConfigRecord,
-    own_partition_id: int,
-    candidacy_criterion: CandidacyCriterion,
-    device: torch.device,
-) -> None:
-    status = config.get("incorporation_outcome_status")
-    outcome_pid = config.get("candidate_outcome_partition_id")
-    if status != "none" and int(outcome_pid) == own_partition_id:
-        if status == "accepted":
-            _stash_local_checkpoint(context, model, _PROMOTED_CHECKPOINT_KEY)
-            model.reset_local_branch()
-            candidacy_criterion.notify_outcome(incorporated=True)
-        elif status == "reverted":
-            _restore_local_checkpoint(context, model, _PROMOTED_CHECKPOINT_KEY, device)
-            candidacy_criterion.notify_outcome(incorporated=False)
-        elif status == "confirmed":
-            _clear_checkpoint(context, _PROMOTED_CHECKPOINT_KEY)
-
-    if config.get("last_incorporation_reverted", False):
-        _restore_local_checkpoint(context, model, _VOTE_ADAPT_CHECKPOINT_KEY, device)
-    if config.get("last_incorporation_confirmed", False):
-        _clear_checkpoint(context, _VOTE_ADAPT_CHECKPOINT_KEY)
-
-
-def _vote_mode(context: Context) -> str:
-    return str(context.run_config.get("vote-mode", "legacy")).strip().lower()
-
-
-def _reply_with_payload(msg: Message, metrics_reply: MetricRecord, payload) -> Message:
-    content = {"metrics": metrics_reply}
-    if payload is not None:
-        content["config"] = ConfigRecord({"mofe_stats": pickle.dumps(payload)})
-    return Message(content=RecordDict(content), reply_to=msg)
+def _apply_global_der_topology(model: FCLModel, config: ConfigRecord) -> None:
+    if "global_der_topology" in config:
+        model.load_global_der_topology(pickle.loads(config["global_der_topology"]))
 
 
 def _load_global_prototypes(
@@ -289,6 +264,11 @@ def _load_global_prototypes(
         mu_global, class_ids = pickle.loads(config["global_prototypes"])
         model.classifier.update_from_global(mu_global, class_ids)
         known_consolidated.update([int(c) for c in class_ids.tolist()])
+    if "global_block_prototypes" in config:
+        clf = model.classifier
+        for g, (mu_g, ids_g) in pickle.loads(config["global_block_prototypes"]).items():
+            if g < len(clf.global_dims):
+                clf.set_global_block_prototypes(g, mu_g, ids_g)
 
 
 def _load_client_data(msg: Message, context: Context):
@@ -335,6 +315,20 @@ def _load_client_data(msg: Message, context: Context):
             .strip()
             .lower(),
             seed=int(context.run_config.get("seed", 0)),
+            class_order=(
+                [
+                    c
+                    for step in schedule_from_config(
+                        context.run_config,
+                        int(context.run_config["num-classes-total"]),
+                        classes_per_step,
+                    )
+                    for c in step
+                ]
+                if classes_per_step is not None
+                and "num-classes-total" in context.run_config
+                else None
+            ),
         ),
         partition_id,
     )
@@ -352,127 +346,161 @@ def _current_num_classes_seen(context: Context, current_round: int) -> Optional[
         return None
 
     num_classes_total = int(context.run_config["num-classes-total"])
-    schedule = build_class_schedule(num_classes_total, classes_per_step)
+    schedule = schedule_from_config(
+        context.run_config, num_classes_total, classes_per_step
+    )
     rounds_per_step = int(context.run_config.get("rounds-per-step", 1))
     return len(classes_seen_until_round(current_round, rounds_per_step, schedule))
 
 
-def _incorporated_signature(model: FCLModel) -> str:
-    topologies = [adapter_topology(a) for a in model.incorporated_adapters]
-    return hashlib.sha1(repr(topologies).encode("utf-8")).hexdigest()
-
-
-def _snapshot_global_branch(context: Context, model: FCLModel) -> None:
-    buffer = io.BytesIO()
-    torch.save(
-        {
-            "feature_extractor": model.feature_extractor,
-            "adapter_global": model.adapter_global,
-            "incorporated_adapters": model.incorporated_adapters,
-        },
-        buffer,
+def _der_step_id(context: Context, current_round: int) -> int:
+    """Class step the round belongs to (one local module per step). Without a class
+    schedule, `der-module-rounds` rounds make a step."""
+    scenario = str(context.run_config.get("training-scenario", "federated")).lower()
+    raw = context.run_config.get("classes-per-step", None)
+    classes_per_step = resolve_classes_per_step(
+        scenario, int(raw) if raw is not None else None
     )
-    context.state[_KD_TEACHER_SNAPSHOT_KEY] = ConfigRecord({"blob": buffer.getvalue()})
-    context.state[_KD_TEACHER_INCORP_SIG_KEY] = ConfigRecord(
-        {"sig": _incorporated_signature(model)}
+    rps = int(context.run_config.get("rounds-per-step", 1))
+    if classes_per_step is None:
+        return (max(current_round, 1) - 1) // int(
+            context.run_config.get("der-module-rounds", 10)
+        )
+    schedule = schedule_from_config(
+        context.run_config,
+        int(context.run_config["num-classes-total"]),
+        classes_per_step,
     )
+    return current_step_index(current_round, rps, schedule)
 
 
-def _sync_kd_teacher_incorporated(context: Context, model: FCLModel) -> None:
-    if _KD_TEACHER_SNAPSHOT_KEY not in context.state:
-        return
-
-    signature = _incorporated_signature(model)
-    stored = (
-        context.state[_KD_TEACHER_INCORP_SIG_KEY]["sig"]
-        if _KD_TEACHER_INCORP_SIG_KEY in context.state
-        else None
-    )
-    if stored == signature:
-        return
-
-    blob = context.state[_KD_TEACHER_SNAPSHOT_KEY]["blob"]
-    bundle = torch.load(io.BytesIO(blob), map_location="cpu", weights_only=False)
-    bundle["incorporated_adapters"] = copy.deepcopy(model.incorporated_adapters).cpu()
-    buffer = io.BytesIO()
-    torch.save(bundle, buffer)
-    context.state[_KD_TEACHER_SNAPSHOT_KEY] = ConfigRecord({"blob": buffer.getvalue()})
-    context.state[_KD_TEACHER_INCORP_SIG_KEY] = ConfigRecord({"sig": signature})
-    print(
-        f"[kd teacher synced: now holds {len(model.incorporated_adapters)} "
-        "incorporated adapter(s)]"
-    )
-
-
-def _load_kd_teacher_embed_fn(context: Context, device: torch.device):
-    if _KD_TEACHER_SNAPSHOT_KEY not in context.state:
-        return None
-    blob = context.state[_KD_TEACHER_SNAPSHOT_KEY]["blob"]
-    bundle = torch.load(io.BytesIO(blob), map_location=device, weights_only=False)
-    frozen_fe = bundle["feature_extractor"].to(device)
-    frozen_ag = bundle["adapter_global"].to(device)
-    frozen_incorp = bundle["incorporated_adapters"].to(device)
-    for module in (frozen_fe, frozen_ag, frozen_incorp):
-        module.eval()
-        for p in module.parameters():
-            p.requires_grad_(False)
-
-    def _embed_global(x: torch.Tensor) -> torch.Tensor:
-        with torch.no_grad():
-            feats = frozen_fe(x)
-            x_global = frozen_ag(feats)
-            if len(frozen_incorp) > 0:
-                x_global = x_global + sum(
-                    a.forward_delta(x_global)
-                    for a in frozen_incorp
-                    if isinstance(a, Adapter)
-                )
-            return x_global
-
-    return _embed_global
-
-
-def _resolve_kd_teacher(
+def _der_expand(
     context: Context,
     model: FCLModel,
+    train_loader,
+    local_class_ids: set,
+    known_consolidated: set,
     current_round: int,
-    lambda_kd: float,
     device: torch.device,
-):
-    num_classes = _current_num_classes_seen(context, current_round)
-
-    if num_classes is None:
-        refresh_every = int(context.run_config.get("kd-refresh-rounds", 10))
-        block_idx = (current_round - 1) // refresh_every
-        last_block = (
-            int(context.state[_KD_TEACHER_MARKER_KEY]["n"])
-            if _KD_TEACHER_MARKER_KEY in context.state
-            else None
-        )
-        if last_block is None:
-            context.state[_KD_TEACHER_MARKER_KEY] = ConfigRecord({"n": block_idx})
-            return 0.0, None  # first block: nothing old to distill against yet
-        if block_idx > last_block:
-            _snapshot_global_branch(context, model)
-            context.state[_KD_TEACHER_MARKER_KEY] = ConfigRecord({"n": block_idx})
-        _sync_kd_teacher_incorporated(context, model)
-        return lambda_kd, _load_kd_teacher_embed_fn(context, device)
-
-    last_num_classes = (
-        int(context.state[_KD_TEACHER_MARKER_KEY]["n"])
-        if _KD_TEACHER_MARKER_KEY in context.state
+    enable_expansion: bool,
+) -> tuple[bool, str]:
+    """Step-gated growth of the local DER branch (see StepExpansionPolicy)."""
+    clf = model.classifier
+    if clf.num_classes == 0:
+        return False, "no_classes"
+    owned = clf.locally_owned()
+    unowned = [c for c in local_class_ids if c >= clf.num_classes or not bool(owned[c])]
+    step_id = _der_step_id(context, current_round)
+    policy = StepExpansionPolicy(
+        max_modules=int(context.run_config.get("der-max-modules", 4)),
+        base_width=int(context.run_config.get("der-block-dim", 32)),
+        max_width_mult=float(context.run_config.get("der-width-mult", 1.0)),
+        interference_floor=float(context.run_config.get("interference-floor", 0.5)),
+    )
+    interference = (
+        compute_interference(model, train_loader, known_consolidated, device)
+        if policy.max_width_mult > 1.0
         else None
     )
-    if last_num_classes is None:
-        # First step: no old-class knowledge exists yet, so KD stays off —
-        # just remember the current class count to detect the next change.
-        context.state[_KD_TEACHER_MARKER_KEY] = ConfigRecord({"n": num_classes})
-        return 0.0, None
-    if num_classes > last_num_classes:
-        _snapshot_global_branch(context, model)
-        context.state[_KD_TEACHER_MARKER_KEY] = ConfigRecord({"n": num_classes})
-    _sync_kd_teacher_incorporated(context, model)
-    return lambda_kd, _load_kd_teacher_embed_fn(context, device)
+    decision = policy.decide(
+        num_modules=model.der_branch.num_modules,
+        newest_step=getattr(model, "der_newest_step", None),
+        step_id=step_id,
+        num_unowned_local_classes=len(unowned),
+        interference=interference,
+    )
+    if not (decision.expand and enable_expansion):
+        return False, decision.reason
+    model.der_branch.add_module(decision.width)
+    clf.add_local_block(decision.width)
+    model.der_newest_step = step_id
+    model.der_rounds_trained = 0
+    return True, decision.reason
+
+
+def _der_candidate(
+    context: Context,
+    model: FCLModel,
+    batches: list,
+    local_ids: list,
+    config: ConfigRecord,
+) -> Optional[dict]:
+    """Proposal of the newest local extractor for incorporation (at most once per module,
+    after it has been trained for `der-propose-min-rounds` rounds, never while the server
+    is already handling a candidate or the global budget is full)."""
+    if config.get("candidacy_locked", False):
+        return None
+    n = model.der_branch.num_modules
+    if n == 0 or int(getattr(model, "der_proposed", 0)) >= n:
+        return None
+    if int(getattr(model, "der_rounds_trained", 0)) < int(
+        context.run_config.get("der-propose-min-rounds", 2)
+    ):
+        return None
+    quality = der_block_quality(model, batches, local_ids)
+    if quality < float(context.run_config.get("der-propose-min-quality", 0.0)):
+        return None
+    module = model.der_branch.extractors[-1]
+    buf = io.BytesIO()
+    torch.save(
+        {
+            "width": int(model.der_branch.block_dims[-1]),
+            "state": {k: v.detach().cpu() for k, v in module.state_dict().items()},
+        },
+        buf,
+    )
+    model.der_proposed = n
+    print(f"[client der proposes module {n} (quality={quality:.3f})]")
+    return {
+        "propose_der": True,
+        "candidate_der": buf.getvalue(),
+        "candidate_quality": float(quality),
+    }
+
+
+def _handle_der_vote_round(
+    msg: Message,
+    context: Context,
+    model: FCLModel,
+    device: torch.device,
+) -> Message:
+    config = msg.content["config"]
+    own = int(context.node_config["partition-id"])
+    proposer = int(config.get("candidate_partition_id", -1))
+    (train_loader, valloader, _), _ = _load_client_data(msg, context)
+    n = len(valloader.dataset)
+    if n > 0:
+        eval_loss, eval_acc = test_fn(model, valloader, device)
+        _, eval_acc_global = test_fn(model, valloader, device, branch="global")
+    else:
+        eval_loss = eval_acc = eval_acc_global = 0.0
+    out = {
+        "eval_loss": eval_loss,
+        "eval_acc": eval_acc,
+        "eval_acc_global": eval_acc_global,
+        "num-examples": n,
+        "der_vote": 0.0,
+        "der_voter": 0.0,
+        "acc_before": 0.0,
+        "acc_after": 0.0,
+    }
+    if own != proposer and n > 0:
+        candidate = torch.load(
+            io.BytesIO(config["candidate_der"]), map_location=device, weights_only=False
+        )
+        batches = _device_batches(
+            train_loader, device, max_classes=model.classifier.num_classes
+        )
+        vote, before, after = vote_on_der_block(
+            model,
+            candidate,
+            batches,
+            valloader,
+            device,
+            float(context.run_config.get("vote-margin", 0.03)),
+        )
+        out.update(der_vote=vote, der_voter=1.0, acc_before=before, acc_after=after)
+    return Message(content=RecordDict({"metrics": MetricRecord(out)}), reply_to=msg)
 
 
 @app.train()
@@ -486,54 +514,37 @@ def train(msg: Message, context: Context) -> Message:
     flags = resolve_ablation_flags(context.run_config)
 
     model = _build_model(context)
-    base_params_total = model.parameter_report()["total"]  # no expansion yet
+    base_params_total = model.parameter_report()["total"]  # no local extractor yet
     model.to(device)
-    _apply_incorporated_topology(model, config)
+    _apply_global_der_topology(model, config)
     model.set_global_arrays(msg.content["arrays"].to_torch_state_dict())
     model.to(device)
 
     known_consolidated = _load_local_state(context, model, device)
-    model.to(device)
-    candidacy_criterion = _load_candidacy_criterion(context)
-    _apply_incorporation_outcome(
-        context, model, config, partition_id, candidacy_criterion, device
-    )
     model.to(device)
     _load_global_prototypes(model, config, known_consolidated=known_consolidated)
 
     (train_loader, _, _), partition_id = _load_client_data(msg, context)
 
     if len(train_loader.dataset) == 0:
-        _save_candidacy_criterion(context, candidacy_criterion)
-        arrays_reply = ArrayRecord(model.get_global_arrays())
-        metrics_reply = MetricRecord(
-            {
-                "train_loss": 0.0,
-                "num-examples": 0,
-                "expanded_width": 0,
-                "expanded_depth": 0,
-                "expansion_g": 0.0,
-                **_expansion_term_metrics(),
-                "alpha_mean": 0.0,
-                "contribution_ratio": 0.0,
-                "classifier_scale": float(model.classifier.scale.detach()),
-                **_param_metrics(model, base_params_total),
-            }
-        )
-        config_reply = ConfigRecord({"proto_stats": pickle.dumps((None, None, []))})
-
         content = RecordDict(
             {
-                "arrays": arrays_reply,
-                "metrics": metrics_reply,
-                "config": config_reply,
+                "arrays": ArrayRecord(model.get_global_arrays()),
+                "metrics": MetricRecord(
+                    {
+                        "train_loss": 0.0,
+                        "num-examples": 0,
+                        **_der_metrics(model, False),
+                        "classifier_scale": float(model.classifier.scale.detach()),
+                        **_param_metrics(model, base_params_total),
+                    }
+                ),
+                "config": ConfigRecord({"proto_stats": pickle.dumps((None, None, []))}),
             }
         )
-
         return Message(content=content, reply_to=msg)
 
-    new_class_ids = set()
-    local_class_ids = set()
+    new_class_ids, local_class_ids = set(), set()
     for _, c in train_loader:
         for unique_class in c.unique():
             cid = int(unique_class.item())
@@ -546,79 +557,21 @@ def train(msg: Message, context: Context) -> Message:
         if required_num_classes > model.classifier.num_classes:
             model.classifier._expand(required_num_classes)
 
-    expanded_width, expanded_depth, expansion_g = 0, 0, 0.0
-    term_metrics = _expansion_term_metrics()
-    # The saturation signal g, its terms and the interference are always logged when a
-    # local adapter exists (useful to calibrate theta-exp and interference-floor); the
-    # expansion itself only happens with enable-expansion.
-    if flags.use_local_adapter and model.classifier.num_classes > 0:
-        signal = compute_expansion_signal(
-            model,
-            train_loader,
-            known_consolidated,
-            scale=model.classifier.scale.item(),
-            device=device,
-        )
-        interference = compute_interference(
-            model, train_loader, known_consolidated, device
-        )
-
-        criterion = ExpansionCriterion(
-            theta_exp=context.run_config["theta-exp"],
-            signal_mode=flags.expansion_signal,
-            interference_floor=float(context.run_config.get("interference-floor", 0.5)),
-        )
-        result = criterion.compute(**signal) if signal is not None else None
-        g_value = float(result["g"]) if result is not None else None
-        signal_value = criterion.signal(g_value, interference)
-        if result is not None:
-            expansion_g = g_value
-        term_metrics = _expansion_term_metrics(
-            g_cosine_old=result["g_cosine_old"] if result is not None else None,
-            g_cosine_new=result["g_cosine_new"] if result is not None else None,
-            g_entropy=result["g_entropy"] if result is not None else None,
-            interference=interference,
-            expansion_signal=(
-                signal_value
-                if (result is not None or interference is not None)
-                else None
-            ),
-        )
-
-        # With expansion-signal=g the decision only exists when g does (previous behaviour,
-        # including not touching the adapter's attempt counters otherwise).
-        can_decide = result is not None or (
-            flags.expansion_signal != "g" and interference is not None
-        )
-        if can_decide:
-            cooldown = int(context.run_config.get("expansion-cooldown", 0))
-            last_expansion = (
-                int(context.state[_LAST_EXPANSION_ROUND_KEY]["round"])
-                if _LAST_EXPANSION_ROUND_KEY in context.state
-                else -(10**9)
-            )
-            expansion_allowed = (
-                cooldown <= 0 or current_round - last_expansion >= cooldown
-            )
-
-            if flags.enable_expansion and expansion_allowed:
-                params_local_before = model.parameter_report()["adapter_local"]
-                kind = criterion.step(
-                    model.adapter_local, signal_value, g_reduced_below_threshold=False
-                )
-                if kind is not None:
-                    context.state[_LAST_EXPANSION_ROUND_KEY] = ConfigRecord(
-                        {"round": current_round}
-                    )
-                    params_local_after = model.parameter_report()["adapter_local"]
-                    print(
-                        f"[client {partition_id} expands in {kind} mode "
-                        f"(signal={signal_value:.4f}, g={expansion_g:.4f}, "
-                        f"interference={'n/a' if interference is None else f'{interference:.4f}'}) "
-                        f"| adapter_local params {params_local_before} -> {params_local_after}]"
-                    )
-                    expanded_width = int(kind == "width")
-                    expanded_depth = int(kind == "depth")
+    der_expanded, der_reason = _der_expand(
+        context,
+        model,
+        train_loader,
+        local_class_ids,
+        known_consolidated,
+        current_round,
+        device,
+        flags.enable_expansion,
+    )
+    model.to(device)
+    print(
+        f"[client {partition_id} der: modules={model.der_branch.num_modules} "
+        f"expanded={der_expanded} ({der_reason})]"
+    )
 
     memory = PrototypeMemory(
         embedding_dim=int(context.run_config["hidden-dim"]),
@@ -637,24 +590,6 @@ def train(msg: Message, context: Context) -> Message:
     else:
         lambda_kd, frozen_embed_fn = 0.0, None
 
-    # Split optimizers: KD may act on the local embedding, the shared one, or both. The
-    # teacher only exists after the first step (frozen_embed_fn is None before), so the
-    # presence of the teacher gates both weights.
-    split_active = flags.split_optimizers and flags.use_local_adapter
-    lambda_kd_shared = 0.0
-    if split_active:
-        if flags.kd_on in ("shared", "both") and frozen_embed_fn is not None:
-            lambda_kd_shared = _inherit(context, "lambda-kd-shared", "lambda-kd", 0.5)
-        if flags.kd_on == "shared":
-            lambda_kd = 0.0
-
-    prd_learn_protos = as_bool(
-        context.run_config.get("prd-learn-protos", False), "prd-learn-protos"
-    )
-    prd_proto_lr = context.run_config.get("prd-proto-lr")
-    prd_old_only = as_bool(
-        context.run_config.get("prd-old-only", False), "prd-old-only"
-    )
     drift_comp = as_bool(context.run_config.get("drift-comp", False), "drift-comp")
     start_model = (
         # the model as received (before this round's training): the reference for the drift
@@ -662,12 +597,6 @@ def train(msg: Message, context: Context) -> Message:
         if drift_comp and known_consolidated
         else None
     )
-    loss_probe = (
-        LossTermProbe()
-        if as_bool(context.run_config.get("log-loss-terms", False), "log-loss-terms")
-        else None
-    )
-    prd_out: dict = {}  # filled by train_fn with the learned old prototypes
     train_loss = train_fn(
         model,
         train_loader,
@@ -682,8 +611,6 @@ def train(msg: Message, context: Context) -> Message:
         kd_temperature=float(context.run_config.get("kd-temperature", 2.0)),
         frozen_embed_fn=frozen_embed_fn,
         proximal_mu=_resolve_proximal_mu(config, flags),
-        lambda_mofe=float(context.run_config.get("lambda-mofe", 0.5)),
-        mofe_margin=float(context.run_config.get("mofe-train-margin", 0.0)),
         local_class_ids=sorted(local_class_ids) if flags.ce_local_classes else None,
         proto_prepass=flags.proto_prepass,
         lr_scales={
@@ -693,33 +620,17 @@ def train(msg: Message, context: Context) -> Message:
             ),
             "local": float(context.run_config.get("lr-scale-local", 1.0)),
         },
-        split_optimizers=flags.split_optimizers,
-        lambda_proto_shared=_inherit(
-            context, "lambda-proto-shared", "lambda-proto", 1.0
-        ),
-        lambda_proto_local=_inherit(context, "lambda-proto-local", "lambda-proto", 1.0),
-        lambda_kd_shared=lambda_kd_shared,
         kd_scale_mode=flags.kd_scale_mode,
         kd_logit_scale=float(context.run_config.get("kd-logit-scale", 1.0)),
-        cls_loss=flags.cls_loss,
-        cls_margin=float(context.run_config.get("cls-margin", 0.2)),
-        cls_tau=float(context.run_config.get("cls-tau", 0.1)),
-        prd_learn_protos=prd_learn_protos,
-        prd_proto_lr=None if prd_proto_lr is None else float(prd_proto_lr),
-        prd_out=prd_out,
         prd_reduction=str(context.run_config.get("prd-reduction", "sum")),
         prd_weight=float(context.run_config.get("prd-weight", 1.0)),
-        loss_probe=loss_probe,
-        prd_old_only=prd_old_only,
+        der_cfg=dict(
+            lambda_aux=float(context.run_config.get("der-lambda-aux", 0.0)),
+            lambda_margin=float(context.run_config.get("der-lambda-margin", 0.0)),
+            margin=float(context.run_config.get("der-margin", 4.0)),
+            lambda_shared_ce=float(context.run_config.get("der-lambda-shared-ce", 1.0)),
+        ),
     )
-    loss_term_metrics = loss_probe.summary() if loss_probe is not None else {}
-
-    geometry_metrics: dict = {}
-    if as_bool(context.run_config.get("log-geometry", False), "log-geometry"):
-        # intra/inter-class diagnostics of the trained client (eval mode, no gradient)
-        geometry_metrics = prototype_geometry_metrics(
-            model, train_loader, device, known_consolidated
-        )
 
     if flags.proto_postpass:
         # Statistics of the trained model (eval mode) replace the ones accumulated while
@@ -729,21 +640,23 @@ def train(msg: Message, context: Context) -> Message:
     sum_h, counts, class_ids = memory.get_stats()
     memory.reset()
 
+    model.der_rounds_trained = int(getattr(model, "der_rounds_trained", 0)) + 1
+    batches = _device_batches(train_loader, device, max_classes=memory.num_classes)
+    gblock_stats = collect_global_block_stats(model, batches, sorted(local_class_ids))
+    der_proposal = None
+    if flags.enable_incorporation:
+        der_proposal = _der_candidate(
+            context, model, batches, sorted(local_class_ids), config
+        )
+
     _save_local_state(context, model, known_consolidated)
 
     config_reply_data = {"proto_stats": pickle.dumps((sum_h, counts, class_ids))}
-    prd_metrics: dict = {}
-    if prd_learn_protos:
-        if prd_out:
-            # learned prototypes of the OLD classes: the server folds them in by EMA
-            config_reply_data["old_proto_update"] = pickle.dumps(
-                (prd_out["class_ids"], prd_out["prototypes"], prd_out["num_samples"])
-            )
-        # constant key set across clients (Flower skips aggregation otherwise)
-        prd_metrics = {
-            "prd_old_classes": float(len(prd_out["class_ids"])) if prd_out else 0.0,
-            "prd_proto_drift": float(prd_out["drift"]) if prd_out else 0.0,
-        }
+    if gblock_stats:
+        config_reply_data["gblock_stats"] = pickle.dumps(gblock_stats)
+    if der_proposal is not None:
+        config_reply_data.update(der_proposal)
+        config_reply_data["candidate_partition_id"] = partition_id
 
     dc_metrics: dict = {}
     if drift_comp:
@@ -778,174 +691,24 @@ def train(msg: Message, context: Context) -> Message:
             "dc_mass_mean": float(mass_d.mean()) if drift is not None else 0.0,
         }
 
-    alpha_mean = model.alpha_gate.mean_alpha() if flags.use_local_adapter else 0.0
-    contribution_ratio = (
-        compute_local_contribution_ratio(model, train_loader, device)
-        if flags.use_local_adapter
-        else None
-    )
-    should_propose = False
-    if flags.enable_incorporation:
-        should_propose = candidacy_criterion.step(
-            contribution_ratio if contribution_ratio is not None else 0.0,
-            local_acc=None,
-        )
-    if should_propose and not config.get("candidacy_locked", False):
-        candidate = promote_to_incorporated(model.adapter_local, model.alpha_gate)
-        buffer = io.BytesIO()
-        torch.save(candidate, buffer)
-        config_reply_data["propose_candidate"] = True
-        config_reply_data["candidate_adapter"] = buffer.getvalue()
-        config_reply_data["candidate_partition_id"] = partition_id
-        print(
-            f"[client {partition_id} proposes incorporation"
-            f"(contribution_ratio={contribution_ratio:.4f}, alpha_mean={alpha_mean:.4f})]"
-        )
-
-    _save_candidacy_criterion(context, candidacy_criterion)
-
-    arrays_reply = ArrayRecord(model.get_global_arrays())
-    metrics_reply = MetricRecord(
-        {
-            "train_loss": train_loss,
-            "num-examples": len(train_loader.dataset),
-            "expanded_width": expanded_width,
-            "expanded_depth": expanded_depth,
-            "expansion_g": expansion_g,
-            **term_metrics,
-            **geometry_metrics,
-            **prd_metrics,
-            **loss_term_metrics,
-            **dc_metrics,
-            "alpha_mean": alpha_mean,
-            # local, learned per client (never aggregated): logged to see how far it drifts from 20
-            "classifier_scale": float(model.classifier.scale.detach()),
-            "contribution_ratio": (
-                contribution_ratio if contribution_ratio is not None else 0.0
-            ),
-            **_param_metrics(model, base_params_total),
-        }
-    )
-    config_reply = ConfigRecord(config_reply_data)
     content = RecordDict(
         {
-            "arrays": arrays_reply,
-            "metrics": metrics_reply,
-            "config": config_reply,
+            "arrays": ArrayRecord(model.get_global_arrays()),
+            "metrics": MetricRecord(
+                {
+                    "train_loss": train_loss,
+                    "num-examples": len(train_loader.dataset),
+                    **_der_metrics(model, der_expanded),
+                    **dc_metrics,
+                    # local, learned per client (never aggregated)
+                    "classifier_scale": float(model.classifier.scale.detach()),
+                    **_param_metrics(model, base_params_total),
+                }
+            ),
+            "config": ConfigRecord(config_reply_data),
         }
     )
-
     return Message(content=content, reply_to=msg)
-
-
-def _handle_vote_round(
-    msg: Message,
-    context: Context,
-    model: FCLModel,
-    known_consolidated: set,
-    device: torch.device,
-    flags: AblationFlags,
-) -> Message:
-    config = msg.content["config"]
-    own_partition_id = int(context.node_config["partition-id"])
-    proposer_partition_id = int(config.get("candidate_partition_id", -1))
-
-    (train_loader, valloader, _), _ = _load_client_data(msg, context)
-    num_examples = len(valloader.dataset)
-
-    # Regular evaluation first (model without candidate, before any adaptation), so
-    # vote rounds report the same eval_* metrics as every other round.
-    if num_examples > 0:
-        eval_loss, eval_acc = test_fn(model, valloader, device)
-        if flags.use_local_adapter:
-            _, eval_acc_global = test_fn(model, valloader, device, branch="global")
-        else:
-            eval_acc_global = eval_acc
-    else:
-        eval_loss, eval_acc, eval_acc_global = 0.0, 0.0, 0.0
-    eval_metrics = {
-        "eval_loss": eval_loss,
-        "eval_acc": eval_acc,
-        "eval_acc_global": eval_acc_global,
-    }
-
-    if own_partition_id == proposer_partition_id or num_examples == 0:
-        metrics_reply = MetricRecord(
-            {
-                **eval_metrics,
-                "vote": 0.0,
-                "acc_before": 0.0,
-                "acc_after": 0.0,
-                "partition_id": own_partition_id,
-                "num-examples": num_examples,
-            }
-        )
-        return Message(content=RecordDict({"metrics": metrics_reply}), reply_to=msg)
-
-    candidate = torch.load(
-        io.BytesIO(config["candidate_adapter"]), map_location=device, weights_only=False
-    )
-    candidate.to(device)
-
-    if _vote_mode(context) == "mofe":
-        # MoFe vote: paired comparison of the validation loss of the shared
-        # embedding with vs. without the candidate (and with the candidate in place
-        # of each incorporated adapter). Nothing is trained or adapted here, so the
-        # two arms differ only by the candidate.
-        payload = build_mofe_payload(
-            model, valloader, device, own_partition_id, "vote", candidate=candidate
-        )
-        gain = payload["stats"]["plus"]["d_sum"]
-        metrics_reply = MetricRecord(
-            {
-                **eval_metrics,
-                "vote": float(gain > 0.0),
-                "acc_before": 0.0,
-                "acc_after": 0.0,
-                "partition_id": own_partition_id,
-                "num-examples": num_examples,
-            }
-        )
-        return _reply_with_payload(msg, metrics_reply, payload)
-
-    _stash_local_checkpoint(context, model, _VOTE_ADAPT_CHECKPOINT_KEY)
-    vote_ce_class_ids = None
-    if flags.ce_local_classes:
-        vote_ce_class_ids = sorted(
-            {int(c) for _, ys in train_loader for c in ys.unique().tolist()}
-        )
-    vote, acc_before, acc_after = vote_on_candidate(
-        model,
-        candidate,
-        train_loader,
-        valloader,
-        device=device,
-        lr=float(
-            context.run_config.get(
-                "vote-adapt-lr", context.run_config.get("learning-rate", 0.001)
-            )
-        ),
-        adapt_steps=int(context.run_config.get("vote-adapt-steps", 10)),
-        vote_margin=float(context.run_config.get("vote-margin", 0.03)),
-        ce_class_ids=vote_ce_class_ids,
-    )
-
-    if vote == 1.0:
-        _save_local_state(context, model, known_consolidated)
-    else:
-        _clear_checkpoint(context, _VOTE_ADAPT_CHECKPOINT_KEY)
-
-    metrics_reply = MetricRecord(
-        {
-            **eval_metrics,
-            "vote": vote,
-            "acc_before": acc_before,
-            "acc_after": acc_after,
-            "partition_id": own_partition_id,
-            "num-examples": num_examples,
-        }
-    )
-    return Message(content=RecordDict({"metrics": metrics_reply}), reply_to=msg)
 
 
 @app.evaluate()
@@ -956,11 +719,10 @@ def evaluate(msg: Message, context: Context) -> Message:
     current_round = int(config.get("server_round", 1))
     base_seed = int(context.run_config.get("seed", 0))
     _seed_everything(base_seed, partition_id, current_round)
-    flags = resolve_ablation_flags(context.run_config)
 
     model = _build_model(context)
     model.to(device)
-    _apply_incorporated_topology(model, config)
+    _apply_global_der_topology(model, config)
     model.set_global_arrays(msg.content["arrays"].to_torch_state_dict())
     model.to(device)
 
@@ -969,51 +731,23 @@ def evaluate(msg: Message, context: Context) -> Message:
     _load_global_prototypes(model, config, known_consolidated=known_consolidated)
 
     if config.get("vote_round", False):
-        return _handle_vote_round(
-            msg, context, model, known_consolidated, device, flags
-        )
+        return _handle_der_vote_round(msg, context, model, device)
 
     (_, valloader, _), _ = _load_client_data(msg, context)
-
     if len(valloader.dataset) == 0:
-        metrics_reply = MetricRecord(
-            {
-                "eval_loss": 0.0,
-                "eval_acc": 0.0,
-                "eval_acc_global": 0.0,
-                "num-examples": 0,
-            }
-        )
-        content = RecordDict({"metrics": metrics_reply})
-        return Message(content=content, reply_to=msg)
-
-    eval_loss, eval_acc = test_fn(model, valloader, device)
-    if flags.use_local_adapter:
-        _, eval_acc_global = test_fn(model, valloader, device, branch="global")
+        metrics = {
+            "eval_loss": 0.0,
+            "eval_acc": 0.0,
+            "eval_acc_global": 0.0,
+            "num-examples": 0,
+        }
     else:
-        eval_acc_global = eval_acc
-
-    metrics_reply = MetricRecord(
-        {
+        eval_loss, eval_acc = test_fn(model, valloader, device)
+        _, eval_acc_global = test_fn(model, valloader, device, branch="global")
+        metrics = {
             "eval_loss": eval_loss,
             "eval_acc": eval_acc,
             "eval_acc_global": eval_acc_global,
             "num-examples": len(valloader.dataset),
         }
-    )
-    payload = None
-    if _vote_mode(context) == "mofe" and flags.enable_incorporation:
-        if len(model.shadow_adapters) > 0:
-            # Candidate on probation: the vote statistics are computed with the
-            # co-trained shadow adapter (with vs. without), every evaluation round.
-            payload = build_mofe_payload(
-                model,
-                valloader,
-                device,
-                partition_id,
-                "vote",
-                candidate=model.shadow_adapters[0],
-            )
-        elif len(model.incorporated_adapters) > 0:
-            payload = build_mofe_payload(model, valloader, device, partition_id, "loo")
-    return _reply_with_payload(msg, metrics_reply, payload)
+    return Message(content=RecordDict({"metrics": MetricRecord(metrics)}), reply_to=msg)
