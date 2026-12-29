@@ -53,7 +53,11 @@ def load_rows(grid_dir: Path) -> list[dict[str, Any]]:
 
 
 def is_number(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isnan(float(v))
+    return (
+        isinstance(v, (int, float))
+        and not isinstance(v, bool)
+        and not math.isnan(float(v))
+    )
 
 
 def fmt(v: Any, nd: int = 4) -> str:
@@ -67,7 +71,12 @@ def fmt(v: Any, nd: int = 4) -> str:
 def mean_std(values: list[float]) -> tuple[float, float]:
     if not values:
         return float("nan"), float("nan")
-    return statistics.fmean(values), (statistics.stdev(values) if len(values) > 1 else 0.0)
+    return statistics.fmean(values), (
+        statistics.stdev(values) if len(values) > 1 else 0.0
+    )
+
+
+ignored_run_columns: list[str] = []  # filled by aggregate(), reported by main()
 
 
 def aggregate(
@@ -80,10 +89,26 @@ def aggregate(
     """Returns (hyperparameter columns, other numeric metric columns, per-configuration rows)."""
     exclude = NON_HYPERPARAM_COLUMNS | extra_metric_columns
     columns = {k for rows in per_seed.values() for r in rows for k in r}
-    hp_cols = sorted(columns - exclude)
+    candidates = sorted(columns - exclude)
+
+    # A column identifies a configuration only if it is SWEPT, i.e. takes more than one value
+    # inside at least one seed's grid. Columns that are constant within every grid (fixed
+    # overrides such as training-scenario, but also `seed` / `class-order-seed`, which differ
+    # BETWEEN seed folders) describe the run, not the configuration: keeping them in the key
+    # would put every seed in a group of its own.
+    def swept(c: str) -> bool:
+        return any(
+            len({r.get(c) for r in rows if r.get(c) is not None}) > 1
+            for rows in per_seed.values()
+        )
+
+    hp_cols = [c for c in candidates if swept(c)]
+    run_level = [c for c in candidates if c not in hp_cols]
+    ignored_run_columns[:] = run_level
     other_metrics = sorted(
         c
-        for c in (columns & exclude) - {"trial", "trial_dir", "status", "error", metric}
+        for c in (columns & exclude)
+        - {"trial", "trial_dir", "status", "error", metric}
         - _ID_COLUMNS
         if any(is_number(r.get(c)) for rows in per_seed.values() for r in rows)
     )
@@ -98,7 +123,9 @@ def aggregate(
             key = tuple(r.get(c) for c in hp_cols)
             table.setdefault(key, {})[seed] = r
 
-    if require_all_seeds:  # before ranking, so ranks and the reference only see full configs
+    if (
+        require_all_seeds
+    ):  # before ranking, so ranks and the reference only see full configs
         table = {k: v for k, v in table.items() if len(v) == len(per_seed)}
 
     # per-seed ranks (1 = best), over the configurations that have a value in that seed
@@ -127,7 +154,11 @@ def aggregate(
             top1=sum(1 for r in ranks[key].values() if r == 1),
         )
         for c in other_metrics:
-            ov = [float(by_seed[s][c]) for s in seeds if s in by_seed and is_number(by_seed[s].get(c))]
+            ov = [
+                float(by_seed[s][c])
+                for s in seeds
+                if s in by_seed and is_number(by_seed[s].get(c))
+            ]
             row[c] = statistics.fmean(ov) if ov else None
         for s in seeds:
             row[f"{metric}@{s}"] = float(by_seed[s][metric]) if s in by_seed else None
@@ -144,7 +175,9 @@ def aggregate(
                 if s in table[row["_key"]] and s in table[ref]
             ]
             if minimize:
-                diffs = [-d for d in diffs]  # positive = better than the reference, always
+                diffs = [
+                    -d for d in diffs
+                ]  # positive = better than the reference, always
             dm, ds = mean_std(diffs)
             row["d_best"] = dm
             row["d_best_std"] = ds
@@ -152,7 +185,9 @@ def aggregate(
     return hp_cols, other_metrics, out
 
 
-def marginals(rows: list[dict[str, Any]], hp_cols: list[str], per_seed_cols: list[str]) -> list[dict]:
+def marginals(
+    rows: list[dict[str, Any]], hp_cols: list[str], per_seed_cols: list[str]
+) -> list[dict]:
     """Mean of the metric (over every configuration x seed that uses the value)."""
     out = []
     for hp in hp_cols:
@@ -165,7 +200,15 @@ def marginals(rows: list[dict[str, Any]], hp_cols: list[str], per_seed_cols: lis
             continue  # not swept
         for value, vals in sorted(groups.items(), key=lambda kv: str(kv[0])):
             m, sd = mean_std(vals)
-            out.append({"hyperparameter": hp, "value": value, "n": len(vals), "mean": m, "std": sd})
+            out.append(
+                {
+                    "hyperparameter": hp,
+                    "value": value,
+                    "n": len(vals),
+                    "mean": m,
+                    "std": sd,
+                }
+            )
     return out
 
 
@@ -179,9 +222,14 @@ def print_table(
     with 4 decimals."""
     headers = headers or {}
     plain = plain or set()
-    cells = [[str(r.get(c)) if c in plain else fmt(r.get(c)) for c in columns] for r in rows]
+    cells = [
+        [str(r.get(c)) if c in plain else fmt(r.get(c)) for c in columns] for r in rows
+    ]
     names = [headers.get(c, c) for c in columns]
-    widths = [max(len(n), *(len(row[i]) for row in cells)) if cells else len(n) for i, n in enumerate(names)]
+    widths = [
+        max(len(n), *(len(row[i]) for row in cells)) if cells else len(n)
+        for i, n in enumerate(names)
+    ]
     print("  ".join(n.ljust(w) for n, w in zip(names, widths)))
     print("  ".join("-" * w for w in widths))
     for row in cells:
@@ -195,30 +243,68 @@ def main() -> None:
         epilog=__doc__,
     )
     src = ap.add_mutually_exclusive_group(required=True)
-    src.add_argument("--root", type=Path, help="folder holding one grid_search results dir per seed (seed_101, ...)")
-    src.add_argument("--grid-dirs", type=Path, nargs="+", help="explicit list of grid_search results dirs")
-    ap.add_argument("--seeds", default=None, help="only these seeds (with --root), e.g. 101-105 or 101,103")
-    ap.add_argument("--metric", default="avg_inc_acc", help="ranking metric (a leaderboard.csv column)")
-    ap.add_argument("--minimize", action="store_true", help="lower is better (e.g. avg_forgetting)")
+    src.add_argument(
+        "--root",
+        type=Path,
+        help="folder holding one grid_search results dir per seed (seed_101, ...)",
+    )
+    src.add_argument(
+        "--grid-dirs",
+        type=Path,
+        nargs="+",
+        help="explicit list of grid_search results dirs",
+    )
+    ap.add_argument(
+        "--seeds",
+        default=None,
+        help="only these seeds (with --root), e.g. 101-105 or 101,103",
+    )
+    ap.add_argument(
+        "--metric",
+        default="avg_inc_acc",
+        help="ranking metric (a leaderboard.csv column)",
+    )
+    ap.add_argument(
+        "--minimize", action="store_true", help="lower is better (e.g. avg_forgetting)"
+    )
     ap.add_argument("--top-n", type=int, default=15)
-    ap.add_argument("--require-all-seeds", action="store_true",
-                    help="drop configurations that do not have a valid result in every seed")
-    ap.add_argument("--extra-metric-columns", default="",
-                    help="comma-separated leaderboard columns to treat as metrics, not hyperparameters")
-    ap.add_argument("--output", type=Path, default=None, help="CSV path (default <root>/aggregate_leaderboard.csv)")
+    ap.add_argument(
+        "--require-all-seeds",
+        action="store_true",
+        help="drop configurations that do not have a valid result in every seed",
+    )
+    ap.add_argument(
+        "--extra-metric-columns",
+        default="",
+        help="comma-separated leaderboard columns to treat as metrics, not hyperparameters",
+    )
+    ap.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="CSV path (default <root>/aggregate_leaderboard.csv)",
+    )
     args = ap.parse_args()
 
-    grid_dirs = find_grid_dirs(args.root, parse_seeds(args.seeds)) if args.root else list(args.grid_dirs)
+    grid_dirs = (
+        find_grid_dirs(args.root, parse_seeds(args.seeds))
+        if args.root
+        else list(args.grid_dirs)
+    )
     if not grid_dirs:
         sys.exit("No grid_search results found (looking for <dir>/leaderboard.csv).")
     per_seed: dict[str, list[dict[str, Any]]] = {}
     for d in grid_dirs:
         label = seed_of(d)
         if label in per_seed:
-            sys.exit(f"Two result dirs map to the same seed label '{label}': pass them separately.")
+            sys.exit(
+                f"Two result dirs map to the same seed label '{label}': pass them separately."
+            )
         per_seed[label] = load_rows(d)
-    print(f"Seeds: {', '.join(per_seed)}  ({len(per_seed)} runs)  |  metric: {args.metric} "
-          f"({'lower' if args.minimize else 'higher'} is better)\n")
+    print(
+        f"Seeds: {', '.join(per_seed)}  ({len(per_seed)} runs)  |  metric: {args.metric} "
+        f"({'lower' if args.minimize else 'higher'} is better)\n"
+    )
 
     extra = {c.strip() for c in args.extra_metric_columns.split(",") if c.strip()}
     if not any(args.metric in r for rows in per_seed.values() for r in rows):
@@ -233,37 +319,72 @@ def main() -> None:
             else "No valid trial (status ok/cached with a numeric metric) in any seed."
         )
 
+    if ignored_run_columns:
+        print(
+            "Not part of the configuration key (constant inside each grid): "
+            + ", ".join(ignored_run_columns)
+            + "\n"
+        )
     n_seeds = len(per_seed)
     incomplete = [r for r in rows if r["n"] < n_seeds]
     if incomplete and not args.require_all_seeds:
-        print(f"warning: {len(incomplete)} configuration(s) are missing in some seed "
-              f"(failed/absent trials); their mean uses fewer seeds (column n). "
-              f"--require-all-seeds drops them.\n")
+        print(
+            f"warning: {len(incomplete)} configuration(s) are missing in some seed "
+            f"(failed/absent trials); their mean uses fewer seeds (column n). "
+            f"--require-all-seeds drops them.\n"
+        )
 
     show = hp_cols + ["n", "mean", "std", "rank", "top1", "d_best", "ge_best"]
-    shown = [c for c in other_metrics if c in ("server_eval_acc", "avg_forgetting", "bwt")]
-    print(f"Top {min(args.top_n, len(rows))} of {len(rows)} configurations (sorted by mean {args.metric}):\n")
+    shown = [
+        c for c in other_metrics if c in ("server_eval_acc", "avg_forgetting", "bwt")
+    ]
+    print(
+        f"Top {min(args.top_n, len(rows))} of {len(rows)} configurations (sorted by mean {args.metric}):\n"
+    )
     print_table(
-        rows[: args.top_n], show + shown, {"d_best": "d_best(mean)", "ge_best": ">=best"},
+        rows[: args.top_n],
+        show + shown,
+        {"d_best": "d_best(mean)", "ge_best": ">=best"},
         plain=set(hp_cols) | {"n", "top1"},
     )
 
     seed_cols = [f"{args.metric}@{s}" for s in per_seed]
     marg = marginals(rows, hp_cols, seed_cols)
     if marg:
-        print(f"\nMarginal effect of each swept hyperparameter value on {args.metric}:\n")
-        print_table(marg, ["hyperparameter", "value", "n", "mean", "std"],
-                    plain={"hyperparameter", "value", "n"})
+        print(
+            f"\nMarginal effect of each swept hyperparameter value on {args.metric}:\n"
+        )
+        print_table(
+            marg,
+            ["hyperparameter", "value", "n", "mean", "std"],
+            plain={"hyperparameter", "value", "n"},
+        )
 
     out_path = args.output or ((args.root or Path(".")) / "aggregate_leaderboard.csv")
-    fields = hp_cols + ["n", "mean", "std", "min", "max", "rank", "top1", "d_best", "d_best_std", "ge_best"] \
-        + other_metrics + seed_cols
+    fields = (
+        hp_cols
+        + [
+            "n",
+            "mean",
+            "std",
+            "min",
+            "max",
+            "rank",
+            "top1",
+            "d_best",
+            "d_best_std",
+            "ge_best",
+        ]
+        + other_metrics
+        + seed_cols
+    )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         w.writeheader()
         w.writerows(
-            {k: (round(v, 6) if isinstance(v, float) else v) for k, v in r.items()} for r in rows
+            {k: (round(v, 6) if isinstance(v, float) else v) for k, v in r.items()}
+            for r in rows
         )
     print(f"\nFull table written to {out_path}")
 
