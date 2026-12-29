@@ -411,7 +411,7 @@ def _der_expand(
     )
     if not (decision.expand and enable_expansion):
         return False, decision.reason
-    model.der_branch.add_module(decision.width)
+    model.der_branch.add_modules(decision.width)
     clf.add_local_block(decision.width)
     model.der_newest_step = step_id
     model.der_rounds_trained = 0
