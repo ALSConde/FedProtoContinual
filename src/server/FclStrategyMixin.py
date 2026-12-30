@@ -81,6 +81,8 @@ class FclStrategyMixin:
             if len(class_ids) > 0:
                 client_stats.append((sum_h, counts, class_ids))
 
+        # Old classes have no samples this round: they only move through the drift of the
+        # local samples around them (optional, key absent unless drift-comp is on).
         drift_updates = collect_old_proto_drift(replies)
         if client_stats:
             self.proto_aggregator.aggregate(client_stats)
@@ -116,5 +118,36 @@ class FclStrategyMixin:
             for key in ("eval_acc", "eval_acc_global", "eval_loss"):
                 if key in metrics:
                     entry[key] = float(metrics[key])
+            entry.update(self._retention_metrics(replies))
             self.client_eval_history.append(entry)
         return metrics
+
+    # Retention metrics (accuracy on every class seen so far, per client) are weighted by their
+    # OWN sample counts: the generic weighting uses the size of the current-step validation set,
+    # which is unrelated to how many old-class windows a client evaluated.
+    _RETENTION_PAIRS = (
+        ("eval_seen_acc", "eval_seen_n"),
+        ("eval_seen_acc_global", "eval_seen_n"),
+        ("eval_old_acc", "eval_old_n"),
+        ("eval_old_acc_global", "eval_old_n"),
+        ("eval_new_acc", "eval_new_n"),
+        ("eval_new_acc_global", "eval_new_n"),
+    )
+
+    def _retention_metrics(self, replies: list) -> dict:
+        """Sample-weighted means over the clients that evaluated at least one window; a key is
+        left out when nobody did (e.g. no old class yet), so it never enters a tail mean.
+        """
+        out: dict = {}
+        for acc_key, n_key in self._RETENTION_PAIRS:
+            num = den = 0.0
+            for r in replies:
+                m = r.content.get("metrics") if r.has_content() else None
+                if m is None or n_key not in m or acc_key not in m:
+                    continue
+                n = float(m[n_key])
+                num += float(m[acc_key]) * n
+                den += n
+            if den > 0:
+                out[acc_key] = num / den
+        return out

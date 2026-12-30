@@ -60,6 +60,10 @@ rounds-per-step = 10
 class-order = "sequential"
 class-order-seed = 0
 eval-batch-size = 16
+# client evaluation on EVERY class seen so far (own held-out recordings): retention of the
+# client's full model vs the shared part. Needs class-incremental + val-split "recording" +
+# class-retention "none"; otherwise the eval_seen/old/new metrics are reported empty.
+client-eval-seen = true
 # --- ablation flags (see src/utils/ablation.py) ---
 fl-algorithm = "fedavg"
 proximal-mu = 0.01

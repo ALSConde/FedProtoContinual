@@ -1,4 +1,4 @@
-"""Minimal federated Class-IL simulator (no Flower runtime, no Ray).
+"""Minimal federated Class-IL simulator for the refactor (no Flower runtime, no Ray).
 
 It drives the REAL client handlers (`src.client.Client_app.train`) with hand-built Flower
 Message / Context objects and a ~40-line server (weighted FedAvg of the shared arrays +
@@ -38,18 +38,24 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from flwr.app import ArrayRecord, ConfigRecord, Context, Message, RecordDict  # noqa: E402
+from flwr.app import (
+    ArrayRecord,
+    ConfigRecord,
+    Context,
+    Message,
+    RecordDict,
+)
 
-from flwr.supercore.task_identity import TaskIdentity  # noqa: E402
+from flwr.supercore.task_identity import TaskIdentity
 
 TaskIdentity.task_id, TaskIdentity.run_id, TaskIdentity.node_id = 1, 1, 0
 
-import src.client.Client_app as CA  # noqa: E402
-from src.client.ClientTask import test_fn  # noqa: E402
-from src.server.DerIncorporation import DerIncorporationState  # noqa: E402
-from src.server.PrototypeAggregator import PrototypeAggregator  # noqa: E402
-from src.utils.ablation import resolve_ablation_flags  # noqa: E402
-from src.utils.data.utd_mahd_dataset import (  # noqa: E402
+import src.client.Client_app as CA
+from src.client.ClientTask import test_fn
+from src.server.DerIncorporation import DerIncorporationState
+from src.server.PrototypeAggregator import PrototypeAggregator
+from src.utils.ablation import resolve_ablation_flags
+from src.utils.data.utd_mahd_dataset import (
     schedule_from_config,
     load_server_test_set,
 )
@@ -146,7 +152,17 @@ def with_blocks(arrays: dict, inc: DerIncorporationState) -> dict:
 
 
 @torch.no_grad()
-def evaluate_client(ctx: Context, arrays: dict, protos, test_loader, seen: list, new: list, device, inc=None, present=None):
+def evaluate_client(
+    ctx: Context,
+    arrays: dict,
+    protos,
+    test_loader,
+    seen: list,
+    new: list,
+    device,
+    inc=None,
+    present=None,
+):
     cfg = ctx.run_config
     model = CA._build_model(ctx)
     model.to(device)
@@ -207,16 +223,64 @@ def evaluate_client(ctx: Context, arrays: dict, protos, test_loader, seen: list,
             is_pres = torch.isin(y, torch.tensor(sorted(present), device=device))
             for name, m_ in (("acc_present", is_pres), ("acc_absent", ~is_pres)):
                 out[name] = (
-                    (pred[m_] == y[m_]).float().mean().item() if bool(m_.any()) else float("nan")
+                    (pred[m_] == y[m_]).float().mean().item()
+                    if bool(m_.any())
+                    else float("nan")
                 )
         if branch != "global":
-            out[tag + "acc_new"] = (pred[is_new] == y[is_new]).float().mean().item() if bool(is_new.any()) else float("nan")
+            out[tag + "acc_new"] = (
+                (pred[is_new] == y[is_new]).float().mean().item()
+                if bool(is_new.any())
+                else float("nan")
+            )
             if bool((~is_new).any()):
-                out[tag + "acc_old"] = (pred[~is_new] == y[~is_new]).float().mean().item()
-                pred_c = (lg + mask_old).argmax(1)  # old classes only: is the old geometry intact?
-                out[tag + "old_cond"] = (pred_c[~is_new] == y[~is_new]).float().mean().item()
+                out[tag + "acc_old"] = (
+                    (pred[~is_new] == y[~is_new]).float().mean().item()
+                )
+                pred_c = (lg + mask_old).argmax(
+                    1
+                )  # old classes only: is the old geometry intact?
+                out[tag + "old_cond"] = (
+                    (pred_c[~is_new] == y[~is_new]).float().mean().item()
+                )
             else:
                 out[tag + "acc_old"] = out[tag + "old_cond"] = float("nan")
+    return out
+
+
+def client_retention(ctxs, arrays: dict, inc, proto_bytes, rnd: int) -> dict:
+    """Client-side retention through the REAL evaluate handler: each client on its own held-out
+    recordings of every class seen so far, weighted by sample counts (as the server does).
+    """
+    conf = ConfigRecord(
+        {
+            "server_round": rnd,
+            **({"global_prototypes": proto_bytes} if proto_bytes else {}),
+        }
+    )
+    ev_arrays = inc.on_configure_train(ArrayRecord(arrays), conf)
+    inc._signal = None
+    conf["vote_round"] = False
+    replies = []
+    for pid, ctx in enumerate(ctxs):
+        m_ = Message(
+            content=RecordDict({"arrays": ev_arrays, "config": conf}),
+            dst_node_id=pid,
+            message_type="evaluate",
+        )
+        replies.append(CA.evaluate(m_, ctx).content["metrics"])
+    out = {}
+    for key, n_key in (
+        ("seen", "eval_seen_n"),
+        ("old", "eval_old_n"),
+        ("new", "eval_new_n"),
+    ):
+        for suffix, tag in (("", ""), ("_global", "_g")):
+            num = sum(
+                float(m[f"eval_{key}_acc{suffix}"]) * float(m[n_key]) for m in replies
+            )
+            den = sum(float(m[n_key]) for m in replies)
+            out[f"ret_{key}{tag}"] = num / den if den > 0 else float("nan")
     return out
 
 
@@ -238,8 +302,11 @@ def run(arm: str, seed: int, args) -> list[dict]:
         else None
     )
     test_loader = load_server_test_set(
-        cfg["data-root"], [int(s) for s in str(cfg["server-eval-subjects"]).split(",")],
-        cfg["window-size"], cfg["stride"], 64,
+        cfg["data-root"],
+        [int(s) for s in str(cfg["server-eval-subjects"]).split(",")],
+        cfg["window-size"],
+        cfg["stride"],
+        64,
     )
     inc = DerIncorporationState(
         enabled=flags.enable_incorporation,
@@ -295,7 +362,10 @@ def run(arm: str, seed: int, args) -> list[dict]:
             proto_bytes = pickle.dumps((mu, ids))
         if inc.enabled:  # evaluate phase: vote on a pending candidate / track accuracy
             conf_e = ConfigRecord(
-                {"server_round": rnd, **({"global_prototypes": proto_bytes} if proto_bytes else {})}
+                {
+                    "server_round": rnd,
+                    **({"global_prototypes": proto_bytes} if proto_bytes else {}),
+                }
             )
             ev_arrays = inc.on_configure_train(ArrayRecord(arrays), ConfigRecord({}))
             inc._signal = None  # the signal belongs to the next train configure
@@ -309,14 +379,20 @@ def run(arm: str, seed: int, args) -> list[dict]:
                 )
                 ev.append(CA.evaluate(m_, ctx))
             tot = sum(float(r.content["metrics"]["num-examples"]) for r in ev) or 1.0
-            acc_e = sum(
-                float(r.content["metrics"]["eval_acc"]) * float(r.content["metrics"]["num-examples"])
-                for r in ev
-            ) / tot
+            acc_e = (
+                sum(
+                    float(r.content["metrics"]["eval_acc"])
+                    * float(r.content["metrics"]["num-examples"])
+                    for r in ev
+                )
+                / tot
+            )
             pending_before = inc.pending is not None
             inc.on_aggregate_evaluate(ev, {"eval_acc": acc_e})
             if pending_before or inc._signal in ("reverted", "confirmed"):
-                print(f"[server der-incorporation round {rnd}: signal={inc._signal} blocks={len(inc.blocks)}]")
+                print(
+                    f"[server der-incorporation round {rnd}: signal={inc._signal} blocks={len(inc.blocks)}]"
+                )
         period = args.rounds_per_step if args.mode == "class-il" else args.eval_every
         if rnd % period == 0:
             step = rnd // period - 1
@@ -330,13 +406,40 @@ def run(arm: str, seed: int, args) -> list[dict]:
             for i in range(n):
                 present = None
                 if args.mode == "dirichlet":
-                    fake = type("M", (), {"content": {"config": {"server_round": rnd}}})()
+                    fake = type(
+                        "M", (), {"content": {"config": {"server_round": rnd}}}
+                    )()
                     (_, _, present), _ = CA._load_client_data(fake, ctxs[i])
                 res.append(
-                    evaluate_client(ctxs[i], arrays, (mu, ids), test_loader, seen, new, device, inc, present)
+                    evaluate_client(
+                        ctxs[i],
+                        arrays,
+                        (mu, ids),
+                        test_loader,
+                        seen,
+                        new,
+                        device,
+                        inc,
+                        present,
+                    )
                 )
-            row = {k: (float(np.nanmean([r[k] for r in res if k in r])) if any(k in r for r in res) else float("nan")) for k in set().union(*[r.keys() for r in res])}
-            row.update(arm=arm, seed=seed, step=step + 1, round=rnd, secs=round(time.time() - t0, 1))
+            ret = client_retention(ctxs, arrays, inc, proto_bytes, rnd)
+            row = {
+                k: (
+                    float(np.nanmean([r[k] for r in res if k in r]))
+                    if any(k in r for r in res)
+                    else float("nan")
+                )
+                for k in set().union(*[r.keys() for r in res])
+            }
+            row.update(ret)
+            row.update(
+                arm=arm,
+                seed=seed,
+                step=step + 1,
+                round=rnd,
+                secs=round(time.time() - t0, 1),
+            )
             m = replies[0].content["metrics"]
             row["der_modules"] = float(m.get("der_modules", 0.0))
             row["global_blocks"] = float(len(inc.blocks))
@@ -349,6 +452,7 @@ def run(arm: str, seed: int, args) -> list[dict]:
                 f"[{arm} s{seed}] step {step + 1}: acc={row['acc']:.3f} old={row['acc_old']:.3f} "
                 f"new={row['acc_new']:.3f} shared={row['shared_acc']:.3f} "
                 f"present={row.get('acc_present', float('nan')):.3f} absent={row.get('acc_absent', float('nan')):.3f} "
+                f"| client seen={row['ret_seen']:.3f}/{row['ret_seen_g']:.3f} old={row['ret_old']:.3f}/{row['ret_old_g']:.3f} new={row['ret_new']:.3f}/{row['ret_new_g']:.3f} (local/shared) "
                 f"modules={row['der_modules']:.0f} gblocks={row['global_blocks']:.0f} "
                 f"(acc/rej/rev={row['inc_accepted']:.0f}/{row['inc_rejected']:.0f}/{row['inc_reverted']:.0f}) ({row['secs']}s)",
                 flush=True,
@@ -361,11 +465,19 @@ def main() -> None:
     ap.add_argument("--arm", default="der", help="|".join(ARMS) + "|all")
     ap.add_argument("--seeds", type=int, nargs="+", default=[0])
     ap.add_argument("--mode", choices=["class-il", "dirichlet"], default="class-il")
-    ap.add_argument("--class-order", choices=["sequential", "random"], default="sequential")
+    ap.add_argument(
+        "--class-order", choices=["sequential", "random"], default="sequential"
+    )
     ap.add_argument("--class-order-seed", type=int, default=0)
-    ap.add_argument("--alpha", type=float, default=0.5, help="dirichlet mode: concentration")
-    ap.add_argument("--rounds", type=int, default=24, help="dirichlet mode: total rounds")
-    ap.add_argument("--eval-every", type=int, default=6, help="dirichlet mode: eval period")
+    ap.add_argument(
+        "--alpha", type=float, default=0.5, help="dirichlet mode: concentration"
+    )
+    ap.add_argument(
+        "--rounds", type=int, default=24, help="dirichlet mode: total rounds"
+    )
+    ap.add_argument(
+        "--eval-every", type=int, default=6, help="dirichlet mode: eval period"
+    )
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--classes-per-step", type=int, default=3)
     ap.add_argument("--rounds-per-step", type=int, default=3)
@@ -386,11 +498,35 @@ def main() -> None:
     # summary: mean over seeds
     print("\n== summary (mean over seeds)")
     for arm in arms:
-        for step in range(1, (args.steps if args.mode == "class-il" else args.rounds // args.eval_every) + 1):
+        for step in range(
+            1,
+            (args.steps if args.mode == "class-il" else args.rounds // args.eval_every)
+            + 1,
+        ):
             sel = [r for r in all_rows if r["arm"] == arm and r["step"] == step]
             if sel:
-                m = {k: np.nanmean([r.get(k, float("nan")) for r in sel]) for k in ("acc", "acc_old", "old_cond", "acc_new", "shared_acc", "acc_present", "acc_absent")}
-                print(f"{arm:9s} step {step}: " + "  ".join(f"{k}={v:.3f}" for k, v in m.items()))
+                m = {
+                    k: np.nanmean([r.get(k, float("nan")) for r in sel])
+                    for k in (
+                        "acc",
+                        "acc_old",
+                        "old_cond",
+                        "acc_new",
+                        "shared_acc",
+                        "acc_present",
+                        "acc_absent",
+                        "ret_seen",
+                        "ret_seen_g",
+                        "ret_old",
+                        "ret_old_g",
+                        "ret_new",
+                        "ret_new_g",
+                    )
+                }
+                print(
+                    f"{arm:9s} step {step}: "
+                    + "  ".join(f"{k}={v:.3f}" for k, v in m.items())
+                )
 
 
 if __name__ == "__main__":

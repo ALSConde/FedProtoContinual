@@ -46,6 +46,7 @@ from .ClientTask import (
     vote_on_der_block,
 )
 from ..utils.data.utd_mahd_dataset import (
+    classes_in_current_step,
     classes_seen_until_round,
     current_step_index,
     load_data,
@@ -271,7 +272,7 @@ def _load_global_prototypes(
                 clf.set_global_block_prototypes(g, mu_g, ids_g)
 
 
-def _load_client_data(msg: Message, context: Context):
+def _load_client_data(msg: Message, context: Context, seen_eval: bool = False):
     partition_id = int(context.node_config["partition-id"])
     num_partitions = int(context.node_config["num-partitions"])
 
@@ -329,6 +330,7 @@ def _load_client_data(msg: Message, context: Context):
                 and "num-classes-total" in context.run_config
                 else None
             ),
+            seen_eval=seen_eval,
         ),
         partition_id,
     )
@@ -711,6 +713,112 @@ def train(msg: Message, context: Context) -> Message:
     return Message(content=content, reply_to=msg)
 
 
+_RETENTION_KEYS = (
+    "eval_seen_acc",
+    "eval_seen_acc_global",
+    "eval_old_acc",
+    "eval_old_acc_global",
+    "eval_new_acc",
+    "eval_new_acc_global",
+    "eval_seen_n",
+    "eval_old_n",
+    "eval_new_n",
+    "eval_seen_classes",
+)
+_retention_skip_reported = False
+
+
+def _retention_supported(context: Context) -> tuple[bool, str]:
+    rc = context.run_config
+    if not as_bool(rc.get("client-eval-seen", True), "client-eval-seen"):
+        return False, "client-eval-seen=false"
+    scenario = str(rc.get("training-scenario", "federated")).lower()
+    if (
+        resolve_classes_per_step(
+            scenario,
+            (
+                int(rc["classes-per-step"])
+                if rc.get("classes-per-step") is not None
+                else None
+            ),
+        )
+        is None
+    ):
+        return False, "not a class-incremental scenario"
+    if str(rc.get("val-split", "recording")).lower() != "recording":
+        return False, "val-split must be 'recording'"
+    if str(rc.get("class-retention", "dirichlet")).lower() == "dirichlet":
+        return False, "class-retention must be 'none'"
+    return True, ""
+
+
+def _retention_metrics(
+    msg: Message, context: Context, model: FCLModel, device: torch.device
+) -> dict:
+    """Accuracy of THIS client on every class seen so far, on its own held-out recordings.
+
+    The validation set the client normally reports covers only the classes of the current
+    step (the class schedule is applied before the train/val split), so it says nothing about
+    retention. Here the same per-class recording split is evaluated on all classes seen up to
+    the current round, never on a recording the client trained on. Reported twice: with the
+    client's full model (shared + incorporated + own extractors) and with the shared part only,
+    for all seen classes, for the OLD ones (earlier steps) and for the NEW ones (current step).
+    Each accuracy comes with its sample count so the server can weight it correctly."""
+    global _retention_skip_reported
+    empty = {k: 0.0 for k in _RETENTION_KEYS}
+    ok, why = _retention_supported(context)
+    if not ok:
+        if not _retention_skip_reported:
+            print(f"[retention eval off: {why}]")
+            _retention_skip_reported = True
+        return empty
+
+    (_, val_loader, present), _ = _load_client_data(msg, context, seen_eval=True)
+    if len(val_loader.dataset) == 0:
+        return empty
+
+    current_round = int(msg.content["config"].get("server_round", 1))
+    schedule = schedule_from_config(
+        context.run_config,
+        int(context.run_config["num-classes-total"]),
+        int(context.run_config["classes-per-step"]),
+    )
+    current = set(
+        classes_in_current_step(
+            current_round, int(context.run_config.get("rounds-per-step", 1)), schedule
+        )
+    )
+
+    model.eval()
+    hits = {b: [] for b in ("local", "global")}
+    labels = []
+    with torch.no_grad():
+        for x, y in val_loader:
+            x, y = x.to(device), y.to(device)
+            for branch in hits:
+                hits[branch].append(model.predict_logits(x, branch).argmax(1) == y)
+            labels.append(y)
+    y_all = torch.cat(labels)
+    is_new = torch.tensor(
+        [int(c) in current for c in y_all.tolist()], device=y_all.device
+    )
+    out = dict(empty)
+    for branch, suffix in (("local", ""), ("global", "_global")):
+        ok_all = torch.cat(hits[branch]).float()
+        out[f"eval_seen_acc{suffix}"] = float(ok_all.mean())
+        out[f"eval_new_acc{suffix}"] = (
+            float(ok_all[is_new].mean()) if bool(is_new.any()) else 0.0
+        )
+        out[f"eval_old_acc{suffix}"] = (
+            float(ok_all[~is_new].mean()) if bool((~is_new).any()) else 0.0
+        )
+    out["eval_seen_n"] = float(len(y_all))
+    out["eval_new_n"] = float(is_new.sum())
+    out["eval_old_n"] = float((~is_new).sum())
+    out["eval_seen_classes"] = float(len(present))
+    return out
+
+
 @app.evaluate()
 def evaluate(msg: Message, context: Context) -> Message:
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -734,6 +842,7 @@ def evaluate(msg: Message, context: Context) -> Message:
         return _handle_der_vote_round(msg, context, model, device)
 
     (_, valloader, _), _ = _load_client_data(msg, context)
+    retention = _retention_metrics(msg, context, model, device)
     if len(valloader.dataset) == 0:
         metrics = {
             "eval_loss": 0.0,
@@ -750,4 +859,5 @@ def evaluate(msg: Message, context: Context) -> Message:
             "eval_acc_global": eval_acc_global,
             "num-examples": len(valloader.dataset),
         }
+    metrics.update(retention)
     return Message(content=RecordDict({"metrics": MetricRecord(metrics)}), reply_to=msg)

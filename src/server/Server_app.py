@@ -39,7 +39,12 @@ def _final_window_metrics(
     server_eval_*  : global model on the held-out subjects (generalization to unseen users).
     client_eval_*  : accuracy on each client's own validation split, weighted by size;
                      client_eval_acc uses the personalized embedding, client_eval_acc_global
-                     the shared one (so their difference is the personalization gain).
+                     the shared one (so their difference is the personalization gain). In a
+                     class-incremental run this split holds only the CURRENT step's classes.
+    client_seen_* / client_old_* / client_new_* : retention. The client's own held-out
+                     recordings of ALL classes seen so far (seen), of the classes of earlier
+                     steps (old) and of the current step (new); `_global` = shared part only;
+                     retention_gain_tail = client_old_acc_tail - client_old_acc_global_tail.
     """
     out: dict = {}
     tail_keys = {
@@ -47,6 +52,13 @@ def _final_window_metrics(
         "server_eval_loss_tail": (server_history, "server_eval_loss"),
         "client_eval_acc_tail": (client_history, "eval_acc"),
         "client_eval_acc_global_tail": (client_history, "eval_acc_global"),
+        # retention: every class seen so far, own held-out recordings (see Client_app)
+        "client_seen_acc_tail": (client_history, "eval_seen_acc"),
+        "client_seen_acc_global_tail": (client_history, "eval_seen_acc_global"),
+        "client_old_acc_tail": (client_history, "eval_old_acc"),
+        "client_old_acc_global_tail": (client_history, "eval_old_acc_global"),
+        "client_new_acc_tail": (client_history, "eval_new_acc"),
+        "client_new_acc_global_tail": (client_history, "eval_new_acc_global"),
     }
     for name, (hist, key) in tail_keys.items():
         value = _tail_mean(hist, key, window)
@@ -56,6 +68,13 @@ def _final_window_metrics(
         last = client_history[-1]
         out["client_eval_acc"] = last.get("eval_acc")
         out["client_eval_acc_global"] = last.get("eval_acc_global")
+        out["client_seen_acc"] = last.get("eval_seen_acc")
+        out["client_old_acc"] = last.get("eval_old_acc")
+    if "client_old_acc_tail" in out and "client_old_acc_global_tail" in out:
+        # what the client's own extractors add on the OLD classes, over the shared model
+        out["retention_gain_tail"] = (
+            out["client_old_acc_tail"] - out["client_old_acc_global_tail"]
+        )
     if "client_eval_acc_tail" in out and "client_eval_acc_global_tail" in out:
         out["personalization_gain_tail"] = (
             out["client_eval_acc_tail"] - out["client_eval_acc_global_tail"]

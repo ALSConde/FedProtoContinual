@@ -45,11 +45,6 @@ VAL_SPLIT_WINDOW = "window"
 VAL_SPLIT_RECORDING = "recording"
 VALID_VAL_SPLITS = (VAL_SPLIT_WINDOW, VAL_SPLIT_RECORDING)
 
-_INERTIAL_FILENAME_RE = re.compile(
-    r"a(?P<action>\d{1,2})_s(?P<subject>\d{1,2})_t(?P<trial>\d{1,2})_inertial",
-    re.IGNORECASE,
-)
-
 # Supported class-ordering strategies for dataset construction.
 # sequential: classes are presented in order 0, 1, 2, ...
 # random: classes are presented in a random order, but the same order is used for all
@@ -57,6 +52,11 @@ _INERTIAL_FILENAME_RE = re.compile(
 CLASS_ORDER_SEQUENTIAL = "sequential"
 CLASS_ORDER_RANDOM = "random"
 VALID_CLASS_ORDERS = (CLASS_ORDER_SEQUENTIAL, CLASS_ORDER_RANDOM)
+
+_INERTIAL_FILENAME_RE = re.compile(
+    r"a(?P<action>\d{1,2})_s(?P<subject>\d{1,2})_t(?P<trial>\d{1,2})_inertial",
+    re.IGNORECASE,
+)
 
 
 def _parse_meta_from_path(path: Path) -> Optional[dict]:
@@ -391,14 +391,22 @@ def _apply_class_schedule(
     rounds_per_step: int,
     num_classes_total: Optional[int],
     class_order: Optional[list[int]] = None,
+    cumulative: bool = False,
 ) -> np.ndarray:
+    """Keep the windows of the classes of the CURRENT step (`cumulative=False`, what a
+    client trains on) or of every class seen up to the current step (`cumulative=True`,
+    what the retention evaluation covers)."""
     if classes_per_step is None:
         return client_indices
     total_classes = (
         num_classes_total if num_classes_total is not None else int(labels.max()) + 1
     )
     schedule = build_class_schedule(total_classes, classes_per_step, class_order)
-    allowed_classes = classes_in_current_step(current_round, rounds_per_step, schedule)
+    allowed_classes = (
+        classes_seen_until_round(current_round, rounds_per_step, schedule)
+        if cumulative
+        else classes_in_current_step(current_round, rounds_per_step, schedule)
+    )
     labels_for_client = labels[client_indices]
     mask = np.isin(labels_for_client, list(allowed_classes))
     return client_indices[mask]
@@ -458,6 +466,12 @@ def _split_train_val(
         recs = np.unique(recordings[idx_c])
         if len(recs) < 2:
             continue
+        # One RNG per class (seeded by round_seed and the class id): which recordings of a
+        # class are validation does NOT depend on the other classes present. In class-
+        # incremental runs the classes present change every step, and the retention
+        # evaluation relies on a recording that is validation at the step where its class is
+        # learned staying validation when the class is evaluated later (never trained on).
+        rng = np.random.RandomState((int(round_seed) * 1000003 + int(c)) % (2**32))
         rng.shuffle(recs)
         n_val_rec = min(max(1, int(round(val_fraction * len(recs)))), len(recs) - 1)
         val_mask[idx_c[np.isin(recordings[idx_c], recs[:n_val_rec])]] = True
@@ -489,7 +503,32 @@ def load_data(
     val_split: str = VAL_SPLIT_WINDOW,
     class_retention: str = CLASS_RETENTION_DIRICHLET,
     class_order: Optional[list[int]] = None,
+    seen_eval: bool = False,
 ):
+    """(train_loader, val_loader, client_classes).
+
+    seen_eval=True builds the RETENTION evaluation set instead: the validation recordings
+    (same per-class split as the training run, so never trained on) of EVERY class seen up
+    to `current_round`, without the Dirichlet thinning (it shapes what a client trains on,
+    not what it is tested on). The train loader is then empty. Needs val_split='recording'.
+    Use load_seen_eval_loader().
+    """
+    if seen_eval and val_split != VAL_SPLIT_RECORDING:
+        raise ValueError(
+            "The retention evaluation needs val-split='recording': a recording must be "
+            "validation at every round, which the 'window' split does not guarantee."
+        )
+    if seen_eval and class_retention == CLASS_RETENTION_DIRICHLET:
+        raise ValueError(
+            "The retention evaluation needs class-retention='none': Dirichlet thinning "
+            "changes which recordings reach the split, so a recording that is validation here "
+            "could have been a training recording at the step where its class was learned."
+        )
+    if seen_eval and dirichlet_mode != "static":
+        raise ValueError(
+            "The retention evaluation needs dirichlet-mode='static' (the train/val split of a "
+            "round must be the same split at every other round)."
+        )
 
     if class_retention not in VALID_CLASS_RETENTION:
         raise ValueError(
@@ -561,6 +600,7 @@ def load_data(
                 rounds_per_step,
                 num_classes_total,
                 class_order,
+                cumulative=seen_eval,
             )
             # Same seed formula a subject-mode client with this partition_id would use.
             seed_p = (
@@ -568,7 +608,11 @@ def load_data(
                 if dirichlet_mode == DIRICHLET_DYNAMIC
                 else seed + pid
             )
-            if len(idx) > 0 and class_retention == CLASS_RETENTION_DIRICHLET:
+            if (
+                len(idx) > 0
+                and class_retention == CLASS_RETENTION_DIRICHLET
+                and not seen_eval
+            ):
                 idx = _apply_class_retention(
                     idx, dataset.labels, total_classes, dirichlet_alpha, seed_p
                 )
@@ -612,6 +656,7 @@ def load_data(
             rounds_per_step,
             num_classes_total,
             class_order,
+            cumulative=seen_eval,
         )
 
     if len(client_indices) == 0:
@@ -622,13 +667,26 @@ def load_data(
         client_indices, dataset, val_fraction, round_seed, val_split
     )
 
+    if seen_eval:
+        train_idx = np.array([], dtype=int)
     train_loader = DataLoader(
-        Subset(dataset, train_idx), batch_size=batch_size, shuffle=True
+        Subset(dataset, train_idx), batch_size=batch_size, shuffle=not seen_eval
     )
     val_loader = DataLoader(Subset(dataset, val_idx), batch_size=batch_size)
 
     client_classes = sorted(set(dataset.labels[client_indices].tolist()))
     return train_loader, val_loader, client_classes
+
+
+def load_seen_eval_loader(**load_data_kwargs):
+    """(val_loader, classes_with_data): the client's held-out recordings of every class seen
+    up to `current_round`. Same arguments as load_data."""
+    _, val_loader, _ = load_data(**load_data_kwargs, seen_eval=True)
+    dataset = val_loader.dataset
+    labels = (
+        set(dataset.dataset.labels[dataset.indices].tolist()) if len(dataset) else set()
+    )
+    return val_loader, sorted(int(c) for c in labels)
 
 
 def load_server_test_set(

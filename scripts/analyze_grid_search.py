@@ -75,6 +75,13 @@ NON_HYPERPARAM_COLUMNS = {
     "client_eval_acc_tail",
     "client_eval_acc_global_tail",
     "personalization_gain_tail",
+    "client_seen_acc_tail",
+    "client_seen_acc_global_tail",
+    "client_old_acc_tail",
+    "client_old_acc_global_tail",
+    "client_new_acc_tail",
+    "client_new_acc_global_tail",
+    "retention_gain_tail",
     "error",
 }
 

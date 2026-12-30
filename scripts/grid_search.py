@@ -297,6 +297,13 @@ def _extract_metrics(summary_path: Path) -> dict[str, Any]:
         "client_eval_acc_tail": last_eval.get("client_eval_acc_tail"),
         "client_eval_acc_global_tail": last_eval.get("client_eval_acc_global_tail"),
         "personalization_gain_tail": last_eval.get("personalization_gain_tail"),
+        "client_seen_acc_tail": last_eval.get("client_seen_acc_tail"),
+        "client_seen_acc_global_tail": last_eval.get("client_seen_acc_global_tail"),
+        "client_old_acc_tail": last_eval.get("client_old_acc_tail"),
+        "client_old_acc_global_tail": last_eval.get("client_old_acc_global_tail"),
+        "client_new_acc_tail": last_eval.get("client_new_acc_tail"),
+        "client_new_acc_global_tail": last_eval.get("client_new_acc_global_tail"),
+        "retention_gain_tail": last_eval.get("retention_gain_tail"),
     }
 
 
